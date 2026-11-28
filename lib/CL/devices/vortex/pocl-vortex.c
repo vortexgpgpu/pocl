@@ -132,6 +132,7 @@ typedef struct {
    * round trip. NULL / 0 for plain buffers. */
   vx_buffer_h img_desc_buffer;
   uint64_t    img_desc_address;
+  int32_t     img_desc_tex[2];  /* {_tex_stage,_tex_sampler} as on the device */
 } vortex_buffer_data_t;
 
 /* Not covered by prototypes.inc (only alloc_subbuffer is). */
@@ -1150,7 +1151,10 @@ int pocl_vortex_free_kernel (cl_device_id dev, cl_program program,
  * resetting the others to unbound. Returns the number of DCR writes collected
  * (0 without TEX, so the launch stays a plain vx_enqueue_launch). The descriptor
  * patch is a small synchronous write that must land before the launch reads it;
- * folding it into the batch too awaits the runtime's batch-safe mem-write path. */
+ * folding it into the batch too awaits the runtime's batch-safe mem-write path.
+ * The patch is written only when it changes: after a kernel has run, every
+ * host write first flushes the device's last-level cache to memory, so an
+ * unconditional patch would add that flush to every image launch. */
 static uint32_t vx_tex_bind_images(vortex_device_data_t* dd, _cl_command_node* cmd,
                                    pocl_kernel_metadata_t* meta, uint32_t ptr_size,
                                    uint32_t* dcr_addr, uint32_t* dcr_val) {
@@ -1230,11 +1234,14 @@ static uint32_t vx_tex_bind_images(vortex_device_data_t* dd, _cl_command_node* c
               bd ? (int)((bd->buf_address & 63u) == 0) : -1);
     }
 
-    if (bd && bd->img_desc_buffer) {
+    if (bd && bd->img_desc_buffer
+        && memcmp(bd->img_desc_tex, patch, sizeof(patch)) != 0) {
       vx_event_h ev = NULL;
       if (vx_enqueue_write(dd->vx_queue, bd->img_desc_buffer, patch_off,
-                           patch, sizeof(patch), 0, NULL, &ev) == 0)
-        vx_sync_event(ev);
+                           patch, sizeof(patch), 0, NULL, &ev) == 0
+          && vx_sync_event(ev) == 0) {
+        memcpy(bd->img_desc_tex, patch, sizeof(patch));
+      }
     }
   }
   #undef VX_TEX_EMIT
@@ -1542,6 +1549,8 @@ cl_int pocl_vortex_alloc_mem_obj(cl_device_id dev, cl_mem mem_obj, void *host_pt
     buf_data->origin = 0;
     buf_data->img_desc_buffer = NULL;
     buf_data->img_desc_address = 0;
+    buf_data->img_desc_tex[0] = -1;
+    buf_data->img_desc_tex[1] = 0;
 
     /* Image objects: build the dev_image_t descriptor once, here, and upload it
      * to its own small device buffer. The descriptor is constant for the image's
@@ -1568,7 +1577,8 @@ cl_int pocl_vortex_alloc_mem_obj(cl_device_id dev, cl_mem mem_obj, void *host_pt
         (int32_t)mem_obj->num_mip_levels, (int32_t)mem_obj->num_samples,
         (int32_t)mem_obj->image_channel_order, (int32_t)mem_obj->image_channel_data_type,
         (int32_t)mem_obj->image_channels, (int32_t)mem_obj->image_elem_size,
-        -1 /* _tex_stage: unbound */, 0 /* _tex_sampler */
+        buf_data->img_desc_tex[0] /* _tex_stage: unbound */,
+        buf_data->img_desc_tex[1] /* _tex_sampler */
       };
       memcpy(desc + doff, fields, sizeof(fields));
       doff += (uint32_t)sizeof(fields);
@@ -1654,6 +1664,8 @@ cl_int pocl_vortex_alloc_subbuffer(cl_device_id dev, cl_mem sub_buf) {
   buf_data->buf_address = parent_data->buf_address + sub_buf->origin;
   buf_data->img_desc_buffer = NULL;
   buf_data->img_desc_address = 0;
+  buf_data->img_desc_tex[0] = -1;
+  buf_data->img_desc_tex[1] = 0;
 
   p->extra_ptr = buf_data;
   p->version = 0;
