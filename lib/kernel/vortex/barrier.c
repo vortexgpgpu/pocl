@@ -20,8 +20,27 @@
 #define CLK_GLOBAL_MEM_FENCE  0x02
 #define RISCV_CUSTOM0         0x0B
 
-static __attribute__((always_inline)) inline void vx_fence_(void) {
-  __asm__ volatile ("fence iorw, iorw" ::: "memory");
+/* Vortex turns a fence into cache work: an acquire makes later loads see
+ * stores published at device scope, a release makes earlier stores visible at
+ * device scope. `fence r,r` is an acquire only, `fence w,w` a release only and
+ * `fence rw,rw` both; each costs only its own half.
+ *
+ * Local memory is uncached and no fence acts on it, so a fence over local
+ * memory alone only has to stop the compiler. */
+static __attribute__((always_inline)) inline void vx_fence_acq_rel_(void) {
+  __asm__ volatile ("fence rw, rw" ::: "memory");
+}
+
+static __attribute__((always_inline)) inline void vx_fence_acq_(void) {
+  __asm__ volatile ("fence r, r" ::: "memory");
+}
+
+static __attribute__((always_inline)) inline void vx_fence_rel_(void) {
+  __asm__ volatile ("fence w, w" ::: "memory");
+}
+
+static __attribute__((always_inline)) inline void vx_compiler_fence_(void) {
+  __asm__ volatile ("" ::: "memory");
 }
 
 static __attribute__((always_inline)) inline void
@@ -47,11 +66,16 @@ csr_read_(int csr) {
  * strips it at -O3 (the inline vx_bar asm is not itself convergent); `noduplicate`
  * survives -O3 and is what actually forbids the peel/unroll duplication, and
  * `noinline` keeps barrier() a single call the loop optimizer treats atomically.
- * The Vortex hardware barrier itself is correct. */
+ * The Vortex hardware barrier itself is correct.
+ *
+ * CLK_GLOBAL_MEM_FENCE orders global memory among the work-items of one
+ * work-group, and a work-group runs on one core, whose warps share one data
+ * cache. Nothing has to be invalidated, so a release is enough. The barrier
+ * alone is not: it does not wait for earlier stores to reach that cache. */
 __attribute__((convergent, noduplicate, noinline))
 void _Z7barrierj(int flags) {
   if (flags & CLK_GLOBAL_MEM_FENCE) {
-    vx_fence_();
+    vx_fence_rel_();
   }
   vx_barrier_((int)csr_read_(VX_CSR_CTA_ID),
               (int)csr_read_(VX_CSR_CTA_SIZE));
@@ -61,23 +85,33 @@ void _Z7barrierj(int flags) {
  *
  * The frontend lowers mem_fence(flags) to _cl_mem_fence(uint) (and the
  * read/write variants). POCL's generic lib/kernel/mem_fence.c is not part
- * of the Vortex kernel library, so these symbols were unresolved
- * (e.g. "Cannot find symbol _Z13_cl_mem_fencej in kernel library").
- * A full RISC-V fence provides the required ordering for both local and
- * global memory; emit it directly here for the same -O0 reason as the
- * barrier above.
- */
+ * of the Vortex kernel library, so they are defined here, with the fences
+ * emitted directly for the same -O0 reason as the barrier above.
+ *
+ * A global fence keeps device scope, since kernels pair mem_fence with atomics
+ * to publish data across work-groups: mem_fence is acquire and release,
+ * read_mem_fence orders loads (acquire), write_mem_fence orders stores
+ * (release). */
 void _Z13_cl_mem_fencej(unsigned int flags) {
-  (void)flags;
-  vx_fence_();
+  if (flags & CLK_GLOBAL_MEM_FENCE) {
+    vx_fence_acq_rel_();
+  } else {
+    vx_compiler_fence_();
+  }
 }
 
 void _Z18_cl_read_mem_fencej(unsigned int flags) {
-  (void)flags;
-  vx_fence_();
+  if (flags & CLK_GLOBAL_MEM_FENCE) {
+    vx_fence_acq_();
+  } else {
+    vx_compiler_fence_();
+  }
 }
 
 void _Z19_cl_write_mem_fencej(unsigned int flags) {
-  (void)flags;
-  vx_fence_();
+  if (flags & CLK_GLOBAL_MEM_FENCE) {
+    vx_fence_rel_();
+  } else {
+    vx_compiler_fence_();
+  }
 }
