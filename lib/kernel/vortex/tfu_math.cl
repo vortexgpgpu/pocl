@@ -129,7 +129,6 @@ VX_TFU_F_F (half_cos, vx_half_cos, cos (a))
 VX_TFU_F_F (half_tan, vx_half_tan, tan (a))
 VX_TFU_F_F (half_recip, vx_recip_fast, (stype)1 / a)
 VX_TFU_F_F (half_rsqrt, __vx_rsqrt_fast, rsqrt (a))
-VX_TFU_F_F (half_sqrt, __builtin_sqrtf, sqrt (a))
 VX_TFU_F_FF (half_divide, __vx_fdiv_fast, a / b)
 VX_TFU_F_FF (half_powr, vx_half_powr, powr (a, b))
 

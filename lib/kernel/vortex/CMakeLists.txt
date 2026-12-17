@@ -55,6 +55,11 @@ list(APPEND KERNEL_SOURCES "vortex/vxlibm.c")
 list(REMOVE_ITEM KERNEL_SOURCES "exp.cl")
 list(APPEND KERNEL_SOURCES "vortex/exp.cl")
 
+# half_*: the generic list leaves them to each target.
+foreach(FN cos divide exp exp2 exp10 log log2 log10 powr recip rsqrt sin sqrt tan)
+  list(APPEND KERNEL_SOURCES "half_${FN}.cl")
+endforeach()
+
 # wait_group_events must be a real work-group barrier here: a Vortex work-group
 # spans multiple hardware warps, so the generic empty stub (sound only for the
 # work-item-loop model) lets non-copying warps read the data early.
