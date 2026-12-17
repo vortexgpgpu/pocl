@@ -762,6 +762,17 @@ pocl_vortex_init (unsigned j, cl_device_id dev, const char* parameters)
    * vortex_build_extensions). */
   dev->has_64bit_long = 1;
 
+  /* pocl's default single_fp_config describes the host CPU. Report the Vortex
+   * FPU instead (vortex docs/designs/floating_point_unit.md): IEEE subnormals,
+   * every RISC-V rounding mode, fused fmadd.s, correctly rounded fdiv.s and
+   * fsqrt.s. FPGA builds of the DSP backend on Vivado or Quartus use vendor
+   * operators that flush subnormals and round to nearest only; the device does
+   * not report that. double_fp_config and half_fp_config stay 0: cl_khr_fp64
+   * and cl_khr_fp16 are not advertised (vortex_build_extensions). */
+  dev->single_fp_config = CL_FP_DENORM | CL_FP_INF_NAN | CL_FP_ROUND_TO_NEAREST
+                          | CL_FP_ROUND_TO_ZERO | CL_FP_ROUND_TO_INF
+                          | CL_FP_FMA | CL_FP_CORRECTLY_ROUNDED_DIVIDE_SQRT;
+
   /* Phase 1 (pocl_vortex_v3_proposal.md): opt the Vortex device into the
    * SPIR-V code path. POCL's central pipeline parses SPIR-V into LLVM IR
    * (via lib/CL/devices/spirv_parser.{cc,hh}) before calling the

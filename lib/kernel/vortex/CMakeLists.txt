@@ -74,7 +74,9 @@ foreach(FILE vortex/read_image.cl vortex/write_image.cl
   list(APPEND KERNEL_SOURCES "${FILE}")
 endforeach()
 
-set(KERNEL_CL_FLAGS "-Xclang" "-cl-std=CL${VORTEX_DEVICE_CL_STD}" "-D__OPENCL_C_VERSION__=${VORTEX_DEVICE_CL_VERSION}" "-Xclang" "-cl-ext=all" ${KERNEL_CL_FLAGS})
+# The library serves every build, including -cl-fp32-correctly-rounded-divide-sqrt
+# ones, so its divides and sqrts must not carry clang's !fpmath relaxation.
+set(KERNEL_CL_FLAGS "-Xclang" "-cl-std=CL${VORTEX_DEVICE_CL_STD}" "-D__OPENCL_C_VERSION__=${VORTEX_DEVICE_CL_VERSION}" "-Xclang" "-cl-ext=all" "-cl-fp32-correctly-rounded-divide-sqrt" ${KERNEL_CL_FLAGS})
 
 set(LLC_FLAGS "")
 
