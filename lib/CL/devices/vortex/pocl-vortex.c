@@ -271,6 +271,16 @@ static const char *vortex_native_device_aux_funcs[] = {NULL};
 #define VX_ISA_STD_M (1ull << 12)
 #endif
 
+/* Where the Vortex FPU departs from IEEE 754 (VX_CAPS_ISA_FLAGS 32+23..24). Each
+ * bit reads 0 on an IEEE FPU and on devices built before the bits existed, so an
+ * older vortex2.h without them still decodes a newer device. */
+#ifndef VX_ISA_FPU_FTZ
+#define VX_ISA_FPU_FTZ (1ull << (32 + 23))
+#endif
+#ifndef VX_ISA_FPU_RNE_ONLY
+#define VX_ISA_FPU_RNE_ONLY (1ull << (32 + 24))
+#endif
+
 /* Device XLEN encoded in VX_CAPS_ISA_FLAGS[31:30] (MISA MXL); VX_ISA_ARCH()
  * expands it to 32 / 64. */
 #define VORTEX_ISA_XLEN(flags) ((unsigned)VX_ISA_ARCH (flags))
@@ -313,6 +323,9 @@ static const vortex_isa_feature_t vortex_isa_features[] = {
 #ifdef VX_ISA_EXT_RTU
   { VX_ISA_EXT_RTU, "RTU", NULL },
 #endif
+  /* FPU departures from IEEE 754: narrow single_fp_config (pocl_vortex_init). */
+  { VX_ISA_FPU_FTZ, "FPU_FTZ", NULL },
+  { VX_ISA_FPU_RNE_ONLY, "FPU_RNE_ONLY", NULL },
 };
 
 /* Fatal tier: does the device implement what every kernel this driver emits needs?
@@ -765,13 +778,18 @@ pocl_vortex_init (unsigned j, cl_device_id dev, const char* parameters)
   /* pocl's default single_fp_config describes the host CPU. Report the Vortex
    * FPU instead (vortex docs/designs/floating_point_unit.md): IEEE subnormals,
    * every RISC-V rounding mode, fused fmadd.s, correctly rounded fdiv.s and
-   * fsqrt.s. FPGA builds of the DSP backend on Vivado or Quartus use vendor
-   * operators that flush subnormals and round to nearest only; the device does
-   * not report that. double_fp_config and half_fp_config stay 0: cl_khr_fp64
-   * and cl_khr_fp16 are not advertised (vortex_build_extensions). */
+   * fsqrt.s, less what the device says it departs from. FPGA builds of the DSP
+   * backend use vendor operators that flush subnormals and round to nearest
+   * only. double_fp_config and half_fp_config stay 0: cl_khr_fp64 and
+   * cl_khr_fp16 are not advertised (vortex_build_extensions). */
   dev->single_fp_config = CL_FP_DENORM | CL_FP_INF_NAN | CL_FP_ROUND_TO_NEAREST
                           | CL_FP_ROUND_TO_ZERO | CL_FP_ROUND_TO_INF
                           | CL_FP_FMA | CL_FP_CORRECTLY_ROUNDED_DIVIDE_SQRT;
+  if (isa_flags & VX_ISA_FPU_FTZ)
+    dev->single_fp_config &= ~(cl_device_fp_config)CL_FP_DENORM;
+  if (isa_flags & VX_ISA_FPU_RNE_ONLY)
+    dev->single_fp_config &= ~(cl_device_fp_config)(CL_FP_ROUND_TO_ZERO
+                                                    | CL_FP_ROUND_TO_INF);
 
   /* Phase 1 (pocl_vortex_v3_proposal.md): opt the Vortex device into the
    * SPIR-V code path. POCL's central pipeline parses SPIR-V into LLVM IR
