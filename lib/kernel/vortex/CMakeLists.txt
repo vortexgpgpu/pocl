@@ -58,6 +58,11 @@ foreach(FN exp exp10)
   list(APPEND KERNEL_SOURCES "vortex/${FN}.cl")
 endforeach()
 
+# sinpi, cospi and tanpi with an exact argument reduction; the generic ones
+# exceed OpenCL C's error limits.
+list(REMOVE_ITEM KERNEL_SOURCES "sinpi.cl" "cospi.cl" "tanpi.cl")
+list(APPEND KERNEL_SOURCES "vortex/trigpi.cl")
+
 # half_*: the generic list leaves them to each target.
 foreach(FN cos divide exp exp2 exp10 log log2 log10 powr recip rsqrt sin sqrt tan)
   list(APPEND KERNEL_SOURCES "half_${FN}.cl")
