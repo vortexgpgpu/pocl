@@ -51,9 +51,12 @@ endforeach()
 # so they must resolve inside the kernel bitcode library.
 list(APPEND KERNEL_SOURCES "vortex/vxlibm.c")
 
-# Single-precision exp in float arithmetic instead of libm's double-based expf.
-list(REMOVE_ITEM KERNEL_SOURCES "exp.cl")
-list(APPEND KERNEL_SOURCES "vortex/exp.cl")
+# Single-precision exp and exp10 in float arithmetic instead of libm's
+# double-based expf and exp10f, the latter beyond OpenCL C's 3 ULP.
+foreach(FN exp exp10)
+  list(REMOVE_ITEM KERNEL_SOURCES "${FN}.cl")
+  list(APPEND KERNEL_SOURCES "vortex/${FN}.cl")
+endforeach()
 
 # half_*: the generic list leaves them to each target.
 foreach(FN cos divide exp exp2 exp10 log log2 log10 powr recip rsqrt sin sqrt tan)
