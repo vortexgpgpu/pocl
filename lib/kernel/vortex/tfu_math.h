@@ -1,5 +1,6 @@
-/* The f32 bodies of native_* and half_* on a Vortex device with the TFU
- * (VX_ISA_EXT_TFU): kernel-riscv{32,64}-tfu.bc, through tfu_math.cl.
+/* The f32 bodies of native_*, half_* and the relaxed tan, pow and powr on a
+ * Vortex device with the TFU (VX_ISA_EXT_TFU): kernel-riscv{32,64}-tfu.bc,
+ * through tfu_math.cl.
  *
  * Plain C over a few macros, so that a host program can evaluate the same
  * formulas against the TFU's bit-exact C model (vortex sw/common/tfu.cpp)
@@ -9,6 +10,9 @@
  *   VX_FABS(x)          |x|
  *   VX_AS_INT(x), VX_AS_FLOAT(i)   bit casts between float and int
  *   VX_FDIV_FAST(a, b)  a / b, on the TFU's rcp where the device allows it
+ *   VX_FDIV_FAST_NORMAL(a, b)  the same for |b| in [2^-126, 2^126), or b = 0
+ *   VX_LOG2(x), VX_SIN(x), VX_COS(x)   LLVM's log2, sin and cos, which it
+ *                       lowers to the TFU with afn (the relaxed functions)
  * Products and sums must not be contracted: the error bounds below assume
  * every * and + rounds once.
  *
@@ -150,4 +154,32 @@ static inline float vx_half_sin(float x) { return vx_half_sin_q(x, 0); }
 static inline float vx_half_cos(float x) { return vx_half_sin_q(x, 1); }
 static inline float vx_half_tan(float x) {
   return VX_FDIV_FAST(vx_half_sin_q(x, 0), vx_half_sin_q(x, 1));
+}
+
+/* ---- relaxed ------------------------------------------------------------- */
+
+/* tan, powr and pow under -cl-unsafe-math-optimizations, by the derivations
+ * OpenCL C gives for them there (unsafe math table): sin(x) / cos(x),
+ * 2^(y * log2 x) and 2^(y * log2 |x|) with the sign of x for an odd y. Unlike
+ * half_powr, powr and pow also take a subnormal x. */
+
+/* cospi has no nonzero result below 2^-24, so the divide needs no scaling. */
+static inline float __vx_relaxed_tan(float x) {
+  return VX_FDIV_FAST_NORMAL(VX_SIN(x), VX_COS(x));
+}
+
+/* With VX_LOG2 alone, the absolute error of lg2 near 1 times a large y would
+ * be unbounded. */
+static inline float __vx_relaxed_powr(float x, float y) {
+  float u = x - 1.0f;
+  float l = vx_tfu_pick(vx_tfu_below(u, 0x1p-4f),
+                        vx_tfu_log1p_series(u) * VX_F_LOG2E, VX_LOG2(x));
+  return VX_TFU(ex2, y * l);
+}
+
+/* cospi(y) is -1 for an odd y and 1 for an even one. OpenCL leaves pow of
+ * x < 0 undefined for any other y. */
+static inline float __vx_relaxed_pow(float x, float y) {
+  int sign = VX_AS_INT(x) & VX_AS_INT(VX_TFU(cospi, y)) & (int)0x80000000;
+  return VX_AS_FLOAT(VX_AS_INT(__vx_relaxed_powr(VX_FABS(x), y)) | sign);
 }

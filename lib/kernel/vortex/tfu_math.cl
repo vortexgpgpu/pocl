@@ -1,5 +1,6 @@
-/* native_*, half_* and rsqrt for the TFU variant of the Vortex kernel library
- * (kernel-riscv{32,64}-tfu.bc, loaded on a device with VX_ISA_EXT_TFU).
+/* native_*, half_*, rsqrt and the relaxed math functions for the TFU variant of
+ * the Vortex kernel library (kernel-riscv{32,64}-tfu.bc, loaded on a device
+ * with VX_ISA_EXT_TFU).
  *
  * f32 runs the formulas of tfu_math.h on the TFU. A divide or reciprocal
  * square root calls one of the __vx_*_fast helpers below, whose IEEE body the
@@ -17,6 +18,7 @@
 /* Kept out of line until the driver has rewritten them (the library is built
  * at -O0, and run_passes inlines it later). */
 float __vx_fdiv_fast (float a, float b) { return a / b; }
+float __vx_fdiv_fast_normal (float a, float b) { return a / b; }
 float __vx_rsqrt_fast (float x) { return 1.0f / __builtin_sqrtf (x); }
 
 #define VX_TFU(fn, x) __builtin_riscv_vx_tfu_##fn##f (x)
@@ -25,6 +27,10 @@ float __vx_rsqrt_fast (float x) { return 1.0f / __builtin_sqrtf (x); }
 #define VX_AS_INT(x) as_int (x)
 #define VX_AS_FLOAT(i) as_float (i)
 #define VX_FDIV_FAST(a, b) __vx_fdiv_fast ((a), (b))
+#define VX_FDIV_FAST_NORMAL(a, b) __vx_fdiv_fast_normal ((a), (b))
+#define VX_LOG2(x) __builtin_log2f (x)
+#define VX_SIN(x) __builtin_sinf (x)
+#define VX_COS(x) __builtin_cosf (x)
 
 #include "tfu_math.h"
 
@@ -136,3 +142,38 @@ VX_TFU_F_FF (half_powr, vx_half_powr, powr (a, b))
  * is 1.257. */
 static inline float vx_rsqrt_default (float x) { return __vx_rsqrt_fast (x); }
 VX_TFU_F_F (rsqrt, vx_rsqrt_default, (stype)1 / sqrt (a))
+
+/* The f32 math functions under -cl-unsafe-math-optimizations and
+ * -cl-fast-relaxed-math: the linker redirects a relaxed call of NAME to
+ * _cl_relaxed_NAME (linker.cpp, redirectRelaxedMath), and the driver lets LLVM
+ * lower the math builtins inside to the TFU (vortex_tfu_lower). A scalar call
+ * needs a variant only where LLVM has no TFU lowering for NAME; the driver
+ * makes the others an LLVM intrinsic. */
+#define VX_RELAXED_V_V(NAME, SFN)                                             \
+  IMPLEMENT_BUILTIN_V_V (_cl_relaxed_##NAME, float2, NAME1_2 (SFN))           \
+  IMPLEMENT_BUILTIN_V_V (_cl_relaxed_##NAME, float3, NAME1_3 (SFN))           \
+  IMPLEMENT_BUILTIN_V_V (_cl_relaxed_##NAME, float4, NAME1_4 (SFN))           \
+  IMPLEMENT_BUILTIN_V_V (_cl_relaxed_##NAME, float8, NAME1_8 (SFN))           \
+  IMPLEMENT_BUILTIN_V_V (_cl_relaxed_##NAME, float16, NAME1_16 (SFN))
+
+#define VX_RELAXED_F_FF(NAME, SFN)                                            \
+  IMPLEMENT_BUILTIN_V_VV (_cl_relaxed_##NAME, float, SFN (a, b))              \
+  IMPLEMENT_BUILTIN_V_VV (_cl_relaxed_##NAME, float2, NAME2_2 (SFN))          \
+  IMPLEMENT_BUILTIN_V_VV (_cl_relaxed_##NAME, float3, NAME2_3 (SFN))          \
+  IMPLEMENT_BUILTIN_V_VV (_cl_relaxed_##NAME, float4, NAME2_4 (SFN))          \
+  IMPLEMENT_BUILTIN_V_VV (_cl_relaxed_##NAME, float8, NAME2_8 (SFN))          \
+  IMPLEMENT_BUILTIN_V_VV (_cl_relaxed_##NAME, float16, NAME2_16 (SFN))
+
+VX_RELAXED_V_V (exp, __builtin_expf)
+VX_RELAXED_V_V (exp2, __builtin_exp2f)
+VX_RELAXED_V_V (exp10, __builtin_exp10f)
+VX_RELAXED_V_V (log, __builtin_logf)
+VX_RELAXED_V_V (log2, __builtin_log2f)
+VX_RELAXED_V_V (log10, __builtin_log10f)
+VX_RELAXED_V_V (sin, __builtin_sinf)
+VX_RELAXED_V_V (cos, __builtin_cosf)
+VX_RELAXED_V_V (tanh, __builtin_tanhf)
+IMPLEMENT_BUILTIN_V_V (_cl_relaxed_tan, float, __vx_relaxed_tan (a))
+VX_RELAXED_V_V (tan, __vx_relaxed_tan)
+VX_RELAXED_F_FF (pow, __vx_relaxed_pow)
+VX_RELAXED_F_FF (powr, __vx_relaxed_powr)

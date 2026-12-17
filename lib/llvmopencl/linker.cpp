@@ -964,6 +964,74 @@ static void defineAsCallTo(llvm::Function *F, const llvm::Function *Def) {
   F->addFnAttr(llvm::Attribute::AlwaysInline);
 }
 
+// Splits the mangled name _Z<n><name><parameters> of a builtin.
+static bool splitMangledName(llvm::StringRef Mangled, llvm::StringRef &Name,
+                             llvm::StringRef &Params) {
+  unsigned Len;
+  if (!Mangled.consume_front("_Z") || Mangled.consumeInteger(10, Len) ||
+      Len == 0 || Len > Mangled.size())
+    return false;
+  Name = Mangled.take_front(Len);
+  Params = Mangled.drop_front(Len);
+  return true;
+}
+
+// Whether the program allows an approximation for the builtin that Call calls.
+// The call's own flags say so where it returns a floating-point value. The
+// target's C ABI may return a vector as an integer or through memory instead,
+// and then there are just the options the calling function was compiled with.
+// Clang turns no-signed-zeros off, but not approx-func, in a function with a
+// "#pragma float_control(precise, on)".
+static bool isRelaxedMathCall(const llvm::CallInst &Call) {
+  if (llvm::isa<llvm::FPMathOperator>(Call))
+    return Call.hasApproxFunc();
+  const llvm::Function *Caller = Call.getFunction();
+  return Caller->getFnAttribute("approx-func-fp-math").getValueAsBool() &&
+         Caller->getFnAttribute("no-signed-zeros-fp-math").getValueAsBool();
+}
+
+// Redirects the program's relaxed calls of a builtin to the variant
+// _cl_relaxed_<name> where the kernel library has one for these parameters
+// (Vortex, for its special function unit).
+static void redirectRelaxedMath(llvm::Module *Program,
+                                const llvm::Module *Lib) {
+  llvm::SmallVector<llvm::Function *> Decls;
+  for (llvm::Function &F : *Program)
+    if (F.isDeclaration())
+      Decls.push_back(&F);
+  for (llvm::Function *F : Decls) {
+    llvm::StringRef Name, Params;
+    if (!splitMangledName(F->getName(), Name, Params))
+      continue;
+    // SPIR-V input lacks the prefix; resolveRenamedBuiltins adds it.
+    llvm::StringRef Prefix = Name.consume_front("_cl_") ? "_cl_" : "";
+    std::string Variant = ("relaxed_" + Name).str();
+    auto Mangle = [&](const std::string &N) {
+      return "_Z" + std::to_string(N.size()) + N + Params.str();
+    };
+    if (Lib->getFunction(Mangle("_cl_" + Variant)) == nullptr)
+      continue;
+
+    llvm::SmallVector<llvm::CallInst *> Calls;
+    for (llvm::User *U : F->users()) {
+      auto *Call = llvm::dyn_cast<llvm::CallInst>(U);
+      if (Call != nullptr && Call->getCalledFunction() == F &&
+          isRelaxedMathCall(*Call))
+        Calls.push_back(Call);
+    }
+    if (Calls.empty())
+      continue;
+    auto *Decl = llvm::Function::Create(
+        F->getFunctionType(), F->getLinkage(), F->getAddressSpace(),
+        Mangle(Prefix.str() + Variant), Program);
+    Decl->copyAttributesFrom(F);
+    for (llvm::CallInst *Call : Calls)
+      Call->setCalledFunction(Decl);
+    if (F->use_empty())
+      F->eraseFromParent();
+  }
+}
+
 // SPIR-V input calls the OpenCL builtins by their plain mangled names
 // (_Z10native_cosf), while the kernel library defines them under the names
 // _builtin_renames.h gives them (_Z14_cl_native_cosf). A library without a
@@ -978,13 +1046,12 @@ static void resolveRenamedBuiltins(llvm::Module *Program,
         Lib->getFunction(F.getName()) == nullptr)
       Decls.push_back(&F);
   for (llvm::Function *F : Decls) {
-    llvm::StringRef Rest = F->getName().drop_front(2);
-    unsigned Len;
-    if (Rest.consumeInteger(10, Len) || Len == 0 || Len > Rest.size())
+    llvm::StringRef Name, Params;
+    if (!splitMangledName(F->getName(), Name, Params))
       continue;
     std::string Prefix =
-        "_Z" + std::to_string(Len + 4) + "_cl_" + Rest.take_front(Len).str();
-    std::string Renamed = Prefix + Rest.drop_front(Len).str();
+        "_Z" + std::to_string(Name.size() + 4) + "_cl_" + Name.str();
+    std::string Renamed = Prefix + Params.str();
     const llvm::Function *Def = Lib->getFunction(Renamed);
     if (Def == nullptr || Def->getFunctionType() != F->getFunctionType()) {
       Def = findBuiltinByParams(F, Prefix, Lib);
@@ -1022,6 +1089,7 @@ int link(llvm::Module *Program, const llvm::Module *Lib, std::string &Log,
 
   llvm::Module::iterator FI, FE;
 
+  redirectRelaxedMath(Program, Lib);
   resolveRenamedBuiltins(Program, Lib);
 
   // assign names to all functions

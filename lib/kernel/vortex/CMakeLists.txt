@@ -90,7 +90,8 @@ set(LLC_FLAGS "")
 
 # The TFU variant (kernel-riscv{32,64}-tfu.bc), which the driver loads on a
 # device with the TFU (VX_ISA_EXT_TFU): built for xvortextfu, with the f32
-# native_* and half_* functions and rsqrt on the TFU (tfu_math.cl). Their
+# native_* and half_* functions, rsqrt and variants of the math functions for
+# relaxed math (_cl_relaxed_*) on the TFU (tfu_math.cl). Their
 # divides and reciprocal square roots call helpers that the driver puts on the
 # TFU only where the device's rates allow it; square roots stay on the FPU.
 # Everything else is the same source as the default library, which stays as it

@@ -14,6 +14,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -414,13 +415,37 @@ void vortex_tfu_lower(void* llvm_module, int rcp_fast, int rsqrt_fast) {
     }
   }
 
-  /* 2. The kernel library's divide and rsqrt helpers (tfu_math.cl), which
+  /* 2. The other relaxed calls (tan, pow, powr and every vector overload) go
+   * to the kernel library's *_relaxed_* functions (tfu_math.cl), whose LLVM
+   * intrinsics are still plain. Give them afn, and ninf (a shorter exp) where
+   * every caller in the program waives infinities. */
+  for (llvm::Function &F : *M) {
+    if (F.isDeclaration() || (!F.getName().contains("_cl_relaxed_") &&
+                              !F.getName().starts_with("__vx_relaxed_")))
+      continue;
+    bool no_infs = llvm::all_of(F.users(), [](llvm::User *U) {
+      auto *CI = llvm::dyn_cast<llvm::CallInst>(U);
+      return CI != nullptr && CI->getFunction()
+                                  ->getFnAttribute("no-infs-fp-math")
+                                  .getValueAsBool();
+    });
+    for (llvm::Instruction &I : llvm::instructions(F)) {
+      auto *II = llvm::dyn_cast<llvm::IntrinsicInst>(&I);
+      if (II == nullptr || !llvm::isa<llvm::FPMathOperator>(II))
+        continue;
+      II->setHasApproxFunc(true);
+      II->setHasNoInfs(no_infs);
+    }
+  }
+
+  /* 3. The kernel library's divide and rsqrt helpers (tfu_math.cl), which
    * native_*, half_* and rsqrt call: the TFU form where the device's
    * rates allow it, else the IEEE operation they already hold. The divide
    * carries the flags LLVM's rcp lowering asks for (arcp, ninf; divf
-   * estimates), which scales a tiny or huge divisor; rsqrt is 1 / sqrt with
-   * arcp (sqrtf estimates), which prescales a subnormal x. */
-  if (rcp_fast)
+   * estimates), which scales a tiny or huge divisor, or is the bare rcp where
+   * the divisor cannot be either; rsqrt is 1 / sqrt with arcp (sqrtf
+   * estimates), which prescales a subnormal x. */
+  if (rcp_fast) {
     vortex_tfu_set_body(M, "__vx_fdiv_fast", [](llvm::IRBuilder<> &B, auto &A) {
       llvm::FastMathFlags FMF;
       FMF.setAllowReciprocal();
@@ -429,6 +454,14 @@ void vortex_tfu_lower(void* llvm_module, int rcp_fast, int rsqrt_fast) {
       B.setFastMathFlags(FMF);
       return B.CreateFDiv(A[0], A[1]);
     });
+    vortex_tfu_set_body(
+        M, "__vx_fdiv_fast_normal", [](llvm::IRBuilder<> &B, auto &A) {
+          llvm::Value *Rcp = B.CreateIntrinsic(
+              llvm::Intrinsic::lookupIntrinsicID("llvm.riscv.vx.tfu.rcp"), {},
+              {A[1]});
+          return B.CreateFMul(A[0], Rcp);
+        });
+  }
   if (rsqrt_fast)
     vortex_tfu_set_body(M, "__vx_rsqrt_fast", [](llvm::IRBuilder<> &B, auto &A) {
       llvm::FastMathFlags FMF;
@@ -440,7 +473,7 @@ void vortex_tfu_lower(void* llvm_module, int rcp_fast, int rsqrt_fast) {
           B.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, A[0]));
     });
 
-  /* 3. Every sqrt (fast-math code's, and steps 1 and 2's) loses afn, so it
+  /* 4. Every sqrt (fast-math code's, and steps 1 and 3's) loses afn, so it
    * stays fsqrt.s: LLVM would lower an afn sqrt to x * rsqrt(x) with integer
    * fixups. 1 / sqrt still becomes the TFU's rsqrt, for which LLVM reads only
    * the divide's arcp. setFastMathFlags cannot clear a flag (it ORs). */
