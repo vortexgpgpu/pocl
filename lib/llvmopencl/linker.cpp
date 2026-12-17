@@ -772,9 +772,71 @@ static bool parseBuiltinParams(llvm::StringRef Name,
   return true;
 }
 
+// How a vector of SPIR-V input travels in the library's function, which clang
+// compiled for the target's C ABI.
+enum class VectorABI {
+  None,    // not at all: the types do not correspond
+  Direct,  // as itself
+  Integer, // in the low bytes of an integer
+  Memory   // through a pointer to it
+};
+
+static VectorABI getVectorABI(llvm::Type *Ty, llvm::Type *LibTy,
+                              const llvm::DataLayout &DL) {
+  if (Ty == LibTy)
+    return VectorABI::Direct;
+  if (!Ty->isVectorTy())
+    return VectorABI::None;
+  if (LibTy->isPointerTy() && LibTy->getPointerAddressSpace() == 0)
+    return VectorABI::Memory;
+  if (LibTy->isIntegerTy() &&
+      DL.getTypeStoreSize(Ty) <= DL.getTypeStoreSize(LibTy))
+    return VectorABI::Integer;
+  return VectorABI::None;
+}
+
+static VectorABI getReturnABI(llvm::Type *Ty, const llvm::Function &Def,
+                              const llvm::DataLayout &DL) {
+  if (!Def.hasStructRetAttr())
+    return getVectorABI(Ty, Def.getReturnType(), DL);
+  return Def.getParamStructRetType(0) == Ty ? VectorABI::Memory
+                                            : VectorABI::None;
+}
+
+// The pointee of vloadn or vstoren, which is the element type of the vector it
+// returns or stores, or "" for any other builtin. Signedness does not matter.
+static llvm::StringRef getVloadstorePointee(const llvm::Function *F,
+                                            llvm::StringRef Prefix) {
+  llvm::Type *Ty = nullptr;
+  llvm::StringRef Name = Prefix.substr(Prefix.find("_cl_"));
+  if (Name.consume_front("_cl_vload"))
+    Ty = F->getReturnType();
+  else if (Name.consume_front("_cl_vstore"))
+    Ty = F->getArg(0)->getType();
+  if (Ty == nullptr || !Ty->isVectorTy() || !llvm::all_of(Name, llvm::isDigit))
+    return "";
+  Ty = Ty->getScalarType();
+  if (Ty->isFloatTy())
+    return "float";
+  if (Ty->isDoubleTy())
+    return "double";
+  if (Ty->isHalfTy())
+    return "half";
+  switch (Ty->getIntegerBitWidth()) {
+  case 8:
+    return "char";
+  case 16:
+    return "short";
+  case 32:
+    return "int";
+  default:
+    return "long";
+  }
+}
+
 // Finds the library's definition of the builtin that SPIR-V input declares as
-// F, whose mangled name is Prefix (_Z10_cl_sincos) plus parameters that differ
-// from the library's in their pointers:
+// F, whose mangled name is Prefix (_Z10_cl_sincos) plus its parameters. Those
+// may differ from the library's in how a vector is passed, and in pointers:
 //   - the address space, which the two names spell differently. A generic
 //     pointer matches any overload if the library has no generic one;
 //   - the pointee. SPV_KHR_untyped_pointers has none to give, and the SPIR-V
@@ -783,22 +845,30 @@ static bool parseBuiltinParams(llvm::StringRef Name,
 //     was called, and F stays undefined.
 // The library's pointers must be in address space 0, to which any pointer can
 // be cast.
-static const llvm::Function *findPointerBuiltin(const llvm::Function *F,
-                                                llvm::StringRef Prefix,
-                                                const llvm::Module *Lib) {
+static const llvm::Function *findBuiltinByParams(const llvm::Function *F,
+                                                 llvm::StringRef Prefix,
+                                                 const llvm::Module *Lib) {
   llvm::SmallVector<BuiltinParam> Params;
   if (!parseBuiltinParams(F->getName(), Params) ||
       Params.size() != F->arg_size())
     return nullptr;
+  llvm::StringRef Pointee = getVloadstorePointee(F, Prefix);
+  for (BuiltinParam &Param : Params)
+    if (Param.IsPointer && !Pointee.empty())
+      Param.Type = Pointee.str();
+  bool AnyPointee = Pointee.empty();
 
+  const llvm::DataLayout &DL = Lib->getDataLayout();
   const llvm::Function *Best = nullptr;
   llvm::SmallVector<BuiltinParam> BestParams;
   unsigned BestInexact = ~0U;
   for (const llvm::Function &Def : *Lib) {
     llvm::SmallVector<BuiltinParam> DefParams;
-    if (Def.isDeclaration() || !Def.getName().starts_with(Prefix) ||
-        Def.getReturnType() != F->getReturnType() ||
-        Def.arg_size() != F->arg_size() ||
+    if (Def.isDeclaration() || !Def.getName().starts_with(Prefix))
+      continue;
+    unsigned FirstArg = Def.hasStructRetAttr();
+    if (getReturnABI(F->getReturnType(), Def, DL) == VectorABI::None ||
+        Def.arg_size() != F->arg_size() + FirstArg ||
         !parseBuiltinParams(Def.getName(), DefParams) ||
         DefParams.size() != Params.size())
       continue;
@@ -807,15 +877,16 @@ static const llvm::Function *findPointerBuiltin(const llvm::Function *F,
     unsigned Inexact = 0;
     for (unsigned I = 0; I < Params.size() && Matches; ++I) {
       const BuiltinParam &P = Params[I], &D = DefParams[I];
-      llvm::Type *DefTy = Def.getArg(I)->getType();
+      llvm::Type *DefTy = Def.getArg(FirstArg + I)->getType();
       if (!P.IsPointer) {
-        Matches = !D.IsPointer && P.Type == D.Type &&
-                  F->getArg(I)->getType() == DefTy;
+        Matches =
+            !D.IsPointer && P.Type == D.Type &&
+            getVectorABI(F->getArg(I)->getType(), DefTy, DL) != VectorABI::None;
         continue;
       }
       Matches = D.IsPointer && DefTy->isPointerTy() &&
                 DefTy->getPointerAddressSpace() == 0 &&
-                (P.Type == D.Type || P.Type == "char") &&
+                (P.Type == D.Type || (AnyPointee && P.Type == "char")) &&
                 (P.AS == D.AS || P.AS == SPIR_ADDRESS_SPACE_GENERIC);
       Inexact += P.AS != D.AS;
     }
@@ -834,23 +905,61 @@ static const llvm::Function *findPointerBuiltin(const llvm::Function *F,
   return Best;
 }
 
-// Gives the declaration F a body that calls the library's Def, with F's
-// pointers cast to the address spaces of Def's, as a SPIR wrapper would.
+// Gives the declaration F a body that calls the library's Def, as a SPIR
+// wrapper would: with F's pointers cast to the address spaces of Def's, and its
+// vectors passed as Def's ABI has them.
 static void defineAsCallTo(llvm::Function *F, const llvm::Function *Def) {
+  const llvm::DataLayout &DL = Def->getParent()->getDataLayout();
   llvm::FunctionCallee Callee = F->getParent()->getOrInsertFunction(
       Def->getName(), Def->getFunctionType());
   llvm::IRBuilder<> Builder(llvm::BasicBlock::Create(F->getContext(), "", F));
+  // A value of type From in memory that is also large enough for a To.
+  auto CreateSlot = [&](llvm::Type *From, llvm::Type *To) {
+    llvm::AllocaInst *Slot = Builder.CreateAlloca(
+        DL.getTypeAllocSize(From) < DL.getTypeAllocSize(To) ? To : From, 0u);
+    Slot->setAlignment(
+        std::max(DL.getPrefTypeAlign(From), DL.getPrefTypeAlign(To)));
+    return Slot;
+  };
+
+  llvm::Type *RetTy = F->getReturnType();
+  VectorABI RetABI = getReturnABI(RetTy, *Def, DL);
   llvm::SmallVector<llvm::Value *> Args;
+  if (RetABI == VectorABI::Memory)
+    Args.push_back(CreateSlot(RetTy, RetTy));
   for (llvm::Argument &Arg : F->args()) {
-    llvm::Type *Ty = Def->getArg(Arg.getArgNo())->getType();
-    Args.push_back(Ty->isPointerTy() ? Builder.CreateAddrSpaceCast(&Arg, Ty)
-                                     : &Arg);
+    llvm::Type *Ty = Arg.getType();
+    llvm::Type *DefTy = Def->getArg(Args.size())->getType();
+    if (Ty->isPointerTy()) {
+      Args.push_back(Builder.CreateAddrSpaceCast(&Arg, DefTy));
+      continue;
+    }
+    VectorABI ABI = getVectorABI(Ty, DefTy, DL);
+    if (ABI == VectorABI::Direct) {
+      Args.push_back(&Arg);
+      continue;
+    }
+    bool InMemory = ABI == VectorABI::Memory;
+    llvm::AllocaInst *Slot = CreateSlot(Ty, InMemory ? Ty : DefTy);
+    Builder.CreateStore(&Arg, Slot);
+    Args.push_back(InMemory ? static_cast<llvm::Value *>(Slot)
+                            : Builder.CreateLoad(DefTy, Slot));
   }
+
   llvm::CallInst *Call = Builder.CreateCall(Callee, Args);
-  if (F->getReturnType()->isVoidTy())
+  Call->setAttributes(Def->getAttributes().removeFnAttributes(F->getContext()));
+  if (RetTy->isVoidTy()) {
     Builder.CreateRetVoid();
-  else
+  } else if (RetABI == VectorABI::Direct) {
     Builder.CreateRet(Call);
+  } else {
+    llvm::Value *Slot = Args.empty() ? nullptr : Args[0];
+    if (RetABI == VectorABI::Integer) {
+      Slot = CreateSlot(RetTy, Call->getType());
+      Builder.CreateStore(Call, Slot);
+    }
+    Builder.CreateRet(Builder.CreateLoad(RetTy, Slot));
+  }
   F->setLinkage(llvm::GlobalValue::InternalLinkage);
   F->addFnAttr(llvm::Attribute::AlwaysInline);
 }
@@ -860,8 +969,7 @@ static void defineAsCallTo(llvm::Function *F, const llvm::Function *Def) {
 // _builtin_renames.h gives them (_Z14_cl_native_cosf). A library without a
 // SPIR wrapper (Vortex) has nothing under the plain name: point such a
 // declaration at the renamed definition where the two function types are the
-// same, or call it where they differ in their pointers only. Others are left
-// undefined.
+// same, or call it where the parameters correspond. Others are left undefined.
 static void resolveRenamedBuiltins(llvm::Module *Program,
                                    const llvm::Module *Lib) {
   llvm::SmallVector<llvm::Function *> Decls;
@@ -879,7 +987,7 @@ static void resolveRenamedBuiltins(llvm::Module *Program,
     std::string Renamed = Prefix + Rest.drop_front(Len).str();
     const llvm::Function *Def = Lib->getFunction(Renamed);
     if (Def == nullptr || Def->getFunctionType() != F->getFunctionType()) {
-      Def = findPointerBuiltin(F, Prefix, Lib);
+      Def = findBuiltinByParams(F, Prefix, Lib);
       if (Def != nullptr)
         defineAsCallTo(F, Def);
       continue;
