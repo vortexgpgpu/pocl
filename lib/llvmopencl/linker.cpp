@@ -43,9 +43,12 @@ IGNORE_COMPILER_WARNING("-Wunused-parameter")
 #include <llvm/ADT/SmallSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringSet.h>
+#include <llvm/ADT/StringSwitch.h>
+#include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalValue.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/LegacyPassManager.h>
@@ -65,6 +68,7 @@ IGNORE_COMPILER_WARNING("-Wunused-parameter")
 #include "KernelCompilerUtils.h"
 #include "LLVMUtils.h"
 #include "linker.h"
+#include "pocl_spir.h"
 
 using namespace llvm;
 
@@ -722,12 +726,142 @@ static bool isFinalLinkFunction(cl_device_id ClDev, llvm::StringRef Name) {
   return false;
 }
 
+// One parameter of a mangled OpenCL builtin.
+struct BuiltinParam {
+  std::string Type; // without const, volatile and, for a pointer, its AS
+  bool IsPointer = false;
+  unsigned AS = SPIR_ADDRESS_SPACE_PRIVATE;
+};
+
+// Parses the parameters of the builtin Name. Address spaces are mangled as
+// numbers in SPIR names (PU3AS4f) and by name in a kernel library compiled for
+// a target with a single address space (PU9CLprivatef).
+static bool parseBuiltinParams(llvm::StringRef Name,
+                               llvm::SmallVectorImpl<BuiltinParam> &Params) {
+  std::string Demangled = llvm::demangle(Name);
+  llvm::StringRef List(Demangled);
+  size_t Open = List.find('(');
+  if (Open == llvm::StringRef::npos || !List.consume_back(")"))
+    return false;
+  llvm::SmallVector<llvm::StringRef> Types;
+  List.drop_front(Open + 1).split(Types, ", ");
+  for (llvm::StringRef Type : Types) {
+    BuiltinParam Param;
+    Param.IsPointer = Type.consume_back("*");
+    llvm::SmallVector<llvm::StringRef> Words;
+    Type.split(Words, ' ');
+    if (Param.IsPointer) {
+      unsigned AS = llvm::StringSwitch<unsigned>(Words.back())
+                        .Cases("AS1", "CLglobal", SPIR_ADDRESS_SPACE_GLOBAL)
+                        .Cases("AS2", "CLconstant", SPIR_ADDRESS_SPACE_CONSTANT)
+                        .Cases("AS3", "CLlocal", SPIR_ADDRESS_SPACE_LOCAL)
+                        .Cases("AS4", "CLgeneric", SPIR_ADDRESS_SPACE_GENERIC)
+                        .Case("CLprivate", SPIR_ADDRESS_SPACE_PRIVATE)
+                        .Default(~0U);
+      if (AS != ~0U) {
+        Param.AS = AS;
+        Words.pop_back();
+      }
+    }
+    llvm::erase_if(Words, [](llvm::StringRef W) {
+      return W == "const" || W == "volatile";
+    });
+    Param.Type = llvm::join(Words, " ");
+    Params.push_back(Param);
+  }
+  return true;
+}
+
+// Finds the library's definition of the builtin that SPIR-V input declares as
+// F, whose mangled name is Prefix (_Z10_cl_sincos) plus parameters that differ
+// from the library's in their pointers:
+//   - the address space, which the two names spell differently. A generic
+//     pointer matches any overload if the library has no generic one;
+//   - the pointee. SPV_KHR_untyped_pointers has none to give, and the SPIR-V
+//     reader then mangles it as char. The library knows the pointee, unless it
+//     has overloads that differ only in it: then there is no telling which one
+//     was called, and F stays undefined.
+// The library's pointers must be in address space 0, to which any pointer can
+// be cast.
+static const llvm::Function *findPointerBuiltin(const llvm::Function *F,
+                                                llvm::StringRef Prefix,
+                                                const llvm::Module *Lib) {
+  llvm::SmallVector<BuiltinParam> Params;
+  if (!parseBuiltinParams(F->getName(), Params) ||
+      Params.size() != F->arg_size())
+    return nullptr;
+
+  const llvm::Function *Best = nullptr;
+  llvm::SmallVector<BuiltinParam> BestParams;
+  unsigned BestInexact = ~0U;
+  for (const llvm::Function &Def : *Lib) {
+    llvm::SmallVector<BuiltinParam> DefParams;
+    if (Def.isDeclaration() || !Def.getName().starts_with(Prefix) ||
+        Def.getReturnType() != F->getReturnType() ||
+        Def.arg_size() != F->arg_size() ||
+        !parseBuiltinParams(Def.getName(), DefParams) ||
+        DefParams.size() != Params.size())
+      continue;
+
+    bool Matches = true;
+    unsigned Inexact = 0;
+    for (unsigned I = 0; I < Params.size() && Matches; ++I) {
+      const BuiltinParam &P = Params[I], &D = DefParams[I];
+      llvm::Type *DefTy = Def.getArg(I)->getType();
+      if (!P.IsPointer) {
+        Matches = !D.IsPointer && P.Type == D.Type &&
+                  F->getArg(I)->getType() == DefTy;
+        continue;
+      }
+      Matches = D.IsPointer && DefTy->isPointerTy() &&
+                DefTy->getPointerAddressSpace() == 0 &&
+                (P.Type == D.Type || P.Type == "char") &&
+                (P.AS == D.AS || P.AS == SPIR_ADDRESS_SPACE_GENERIC);
+      Inexact += P.AS != D.AS;
+    }
+    if (!Matches)
+      continue;
+
+    for (unsigned I = 0; Best != nullptr && I < Params.size(); ++I)
+      if (DefParams[I].Type != BestParams[I].Type)
+        return nullptr;
+    if (Inexact < BestInexact) {
+      Best = &Def;
+      BestParams = DefParams;
+      BestInexact = Inexact;
+    }
+  }
+  return Best;
+}
+
+// Gives the declaration F a body that calls the library's Def, with F's
+// pointers cast to the address spaces of Def's, as a SPIR wrapper would.
+static void defineAsCallTo(llvm::Function *F, const llvm::Function *Def) {
+  llvm::FunctionCallee Callee = F->getParent()->getOrInsertFunction(
+      Def->getName(), Def->getFunctionType());
+  llvm::IRBuilder<> Builder(llvm::BasicBlock::Create(F->getContext(), "", F));
+  llvm::SmallVector<llvm::Value *> Args;
+  for (llvm::Argument &Arg : F->args()) {
+    llvm::Type *Ty = Def->getArg(Arg.getArgNo())->getType();
+    Args.push_back(Ty->isPointerTy() ? Builder.CreateAddrSpaceCast(&Arg, Ty)
+                                     : &Arg);
+  }
+  llvm::CallInst *Call = Builder.CreateCall(Callee, Args);
+  if (F->getReturnType()->isVoidTy())
+    Builder.CreateRetVoid();
+  else
+    Builder.CreateRet(Call);
+  F->setLinkage(llvm::GlobalValue::InternalLinkage);
+  F->addFnAttr(llvm::Attribute::AlwaysInline);
+}
+
 // SPIR-V input calls the OpenCL builtins by their plain mangled names
 // (_Z10native_cosf), while the kernel library defines them under the names
 // _builtin_renames.h gives them (_Z14_cl_native_cosf). A library without a
 // SPIR wrapper (Vortex) has nothing under the plain name: point such a
 // declaration at the renamed definition where the two function types are the
-// same, which holds for scalar arguments; others are left undefined.
+// same, or call it where they differ in their pointers only. Others are left
+// undefined.
 static void resolveRenamedBuiltins(llvm::Module *Program,
                                    const llvm::Module *Lib) {
   llvm::SmallVector<llvm::Function *> Decls;
@@ -740,11 +874,16 @@ static void resolveRenamedBuiltins(llvm::Module *Program,
     unsigned Len;
     if (Rest.consumeInteger(10, Len) || Len == 0 || Len > Rest.size())
       continue;
-    std::string Renamed =
-        "_Z" + std::to_string(Len + 4) + "_cl_" + Rest.str();
+    std::string Prefix =
+        "_Z" + std::to_string(Len + 4) + "_cl_" + Rest.take_front(Len).str();
+    std::string Renamed = Prefix + Rest.drop_front(Len).str();
     const llvm::Function *Def = Lib->getFunction(Renamed);
-    if (Def == nullptr || Def->getFunctionType() != F->getFunctionType())
+    if (Def == nullptr || Def->getFunctionType() != F->getFunctionType()) {
+      Def = findPointerBuiltin(F, Prefix, Lib);
+      if (Def != nullptr)
+        defineAsCallTo(F, Def);
       continue;
+    }
     if (llvm::Function *Existing = Program->getFunction(Renamed)) {
       F->replaceAllUsesWith(Existing);
       F->eraseFromParent();
