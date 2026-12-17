@@ -908,10 +908,12 @@ pocl_vortex_init (unsigned j, cl_device_id dev, const char* parameters)
    * vecadd path:
    *   SPV_KHR_untyped_pointers       -- opaque-pointer LLVM IR
    *   SPV_INTEL_fp_fast_math_mode    -- fast-math attrs on FP ops
+   *   SPV_KHR_fma                    -- fma / fmaf, as OpFmaKHR
    * Adding the common SPIR-V hygiene exts as well; they are no-ops if
    * the input doesn't use them. */
   dev->supported_spirv_extensions = "+SPV_KHR_no_integer_wrap_decoration"
                                     ",+SPV_KHR_untyped_pointers"
+                                    ",+SPV_KHR_fma"
                                     ",+SPV_INTEL_fp_fast_math_mode"
                                     ",+SPV_EXT_shader_atomic_float_add"
                                     ",+SPV_INTEL_memory_access_aliasing"
