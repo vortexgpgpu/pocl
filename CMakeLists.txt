@@ -2340,6 +2340,19 @@ if(ENABLE_VORTEX)
   set(VORTEX_DEVICE_CL_VERSION_MINOR 2)
   set(VORTEX_DEVICE_CL_VERSION "120")
   set(VORTEX_DEVICE_CL_STD "1.2")
+  # The TFU (VX_ISA_EXT_TFU) is reached through LLVM's xvortextfu extension:
+  # its __builtin_riscv_vx_tfu_* builtins in the kernel library's TFU variant,
+  # and its fast-math lowering in user code. An LLVM without it builds the
+  # driver as before, and a TFU device then runs without the TFU.
+  custom_try_compile_clang_silent("" "return (int)__builtin_riscv_vx_tfu_rcpf(2.0f);"
+    VORTEX_TFU_RESULT "--target=riscv32" "-march=rv32imaf"
+    "-Xclang" "-target-feature" "-Xclang" "+xvortextfu")
+  if(VORTEX_TFU_RESULT EQUAL 0)
+    set(VORTEX_LLVM_HAS_TFU 1)
+  else()
+    set(VORTEX_LLVM_HAS_TFU 0)
+  endif()
+  message(STATUS "Vortex TFU support in LLVM (xvortextfu): ${VORTEX_LLVM_HAS_TFU}")
 endif()
 
 ##########################################################

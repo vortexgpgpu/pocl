@@ -78,6 +78,11 @@ typedef struct {
    * hardware sampler (Tier A). When clear, every image samples in software. */
   int has_tex;
 
+  /* What kernels may run on the TFU (vortex_tfu_init): VX_ISA_EXT_TFU, and with
+   * it VX_ISA_TFU_RCP_FAST / VX_ISA_TFU_RSQRT_FAST, as the device reports them;
+   * 0 when this pocl's LLVM lacks xvortextfu. */
+  uint64_t tfu;
+
   size_t ctx_refcount;
 
   /* Per-device code-region slot pool. Each live program links its device
@@ -281,6 +286,19 @@ static const char *vortex_native_device_aux_funcs[] = {NULL};
 #define VX_ISA_FPU_RNE_ONLY (1ull << (32 + 24))
 #endif
 
+/* The TFU (VX_CFG_EXT_TFU_ENABLE), and where its rcp / rsqrt run at least at the
+ * rate of the FP divider / square root (VX_CAPS_ISA_FLAGS 32+12, 32+25..26).
+ * The rate bits read 0 on devices built before they existed. */
+#ifndef VX_ISA_EXT_TFU
+#define VX_ISA_EXT_TFU (1ull << (32 + 12))
+#endif
+#ifndef VX_ISA_TFU_RCP_FAST
+#define VX_ISA_TFU_RCP_FAST (1ull << (32 + 25))
+#endif
+#ifndef VX_ISA_TFU_RSQRT_FAST
+#define VX_ISA_TFU_RSQRT_FAST (1ull << (32 + 26))
+#endif
+
 /* Device XLEN encoded in VX_CAPS_ISA_FLAGS[31:30] (MISA MXL); VX_ISA_ARCH()
  * expands it to 32 / 64. */
 #define VORTEX_ISA_XLEN(flags) ((unsigned)VX_ISA_ARCH (flags))
@@ -326,6 +344,10 @@ static const vortex_isa_feature_t vortex_isa_features[] = {
   /* FPU departures from IEEE 754: narrow single_fp_config (pocl_vortex_init). */
   { VX_ISA_FPU_FTZ, "FPU_FTZ", NULL },
   { VX_ISA_FPU_RNE_ONLY, "FPU_RNE_ONLY", NULL },
+  /* The TFU: vortex_tfu_init. */
+  { VX_ISA_EXT_TFU, "TFU", NULL },
+  { VX_ISA_TFU_RCP_FAST, "TFU_RCP_FAST", NULL },
+  { VX_ISA_TFU_RSQRT_FAST, "TFU_RSQRT_FAST", NULL },
 };
 
 /* Fatal tier: does the device implement what every kernel this driver emits needs?
@@ -566,19 +588,77 @@ vortex_check_build_flags (uint64_t isa_flags, int is_64bit)
   return CL_SUCCESS;
 }
 
+/* The TFU (VX_ISA_EXT_TFU) is reached through LLVM's xvortextfu extension, with
+ * xvortextfu among the kernels' target features (pocl_vortex_init_build):
+ *   - the kernel library's TFU variant (lib/kernel/vortex/tfu_math.cl) computes
+ *     the f32 transcendentals of native_* and half_* on it;
+ *   - LLVM lowers f32 transcendentals that carry afn to it, and fast-math calls
+ *     of the library's are turned into those (vortex_tfu_lower);
+ *   - divide and rsqrt, in fast-math code and in native_* / half_* / rsqrt,
+ *     use its rcp and rsqrt only where the device reports the TFU keeping
+ *     pace with the FP divider (VX_ISA_TFU_RCP_FAST) or the FP square root
+ *     (VX_ISA_TFU_RSQRT_FAST); elsewhere the TFU would slow them down;
+ *   - sqrt stays fsqrt.s: on the TFU it takes two operations, rcp(rsqrt). */
+static uint64_t
+vortex_tfu_init (uint64_t isa_flags)
+{
+#ifdef VORTEX_LLVM_HAS_TFU
+  if (isa_flags & VX_ISA_EXT_TFU)
+    return isa_flags & (VX_ISA_EXT_TFU | VX_ISA_TFU_RCP_FAST | VX_ISA_TFU_RSQRT_FAST);
+#else
+  if (isa_flags & VX_ISA_EXT_TFU)
+    POCL_MSG_PRINT_INFO ("Vortex: the device has a TFU, but this pocl's LLVM has no "
+                         "xvortextfu; kernels do not use it.\n");
+#endif
+  return 0;
+}
+
+/* The TFU rates a program may use. A build with
+ * -cl-fp32-correctly-rounded-divide-sqrt uses neither, so its divides stay
+ * fdiv.s, native_divide and native_recip included. */
+static uint64_t
+vortex_tfu_rates (uint64_t tfu, cl_program program)
+{
+  if (program->compiler_options != NULL
+      && strstr (program->compiler_options,
+                 "-cl-fp32-correctly-rounded-divide-sqrt") != NULL)
+    return 0;
+  return tfu & (VX_ISA_TFU_RCP_FAST | VX_ISA_TFU_RSQRT_FAST);
+}
+
+/* The "reciprocal-estimates" (-mrecip=) value for a program's functions, or
+ * NULL: LLVM's rcp lowering of arcp+ninf divides, and its rsqrt for 1 / sqrt.
+ * vortex_tfu_lower has already taken afn off every sqrt, so LLVM's
+ * x * rsqrt(x) sqrt is not used. */
+static const char *
+vortex_tfu_recip (uint64_t rates)
+{
+  int div = (rates & VX_ISA_TFU_RCP_FAST) != 0;
+  int sqrt = (rates & VX_ISA_TFU_RSQRT_FAST) != 0;
+  if (div && sqrt)
+    return "divf,sqrtf";
+  if (div)
+    return "divf";
+  if (sqrt)
+    return "sqrtf";
+  return NULL;
+}
+
 /* Target features for the IR/kernel-library build stage. Derived from the device ISA
  * rather than hardcoded: a device without 'A' must not have clang lower atomics to
  * AMOs, and one without 'D' must not get native double-precision instructions. */
 char* pocl_vortex_init_build(void *data) {
   vortex_device_data_t *dd = (vortex_device_data_t *)data;
   uint64_t isa_flags = (dd != NULL) ? dd->isa_flags : 0;
+  uint64_t tfu = (dd != NULL) ? dd->tfu : 0;
   char flags[256];
 
   /* M and F are mandatory (vortex_isa_check), so they are always present here. */
   snprintf (flags, sizeof (flags),
-            "-target-feature +m -target-feature +f%s%s",
+            "-target-feature +m -target-feature +f%s%s%s",
             (isa_flags & VX_ISA_STD_A) ? " -target-feature +a" : "",
-            (isa_flags & VX_ISA_STD_D) ? " -target-feature +d" : "");
+            (isa_flags & VX_ISA_STD_D) ? " -target-feature +d" : "",
+            tfu ? " -target-feature +xvortextfu" : "");
   return strdup (flags);
 }
 
@@ -667,11 +747,14 @@ void pocl_vortex_init_device_ops(struct pocl_device_ops *ops) {
 char * pocl_vortex_build_hash (cl_device_id dev)
 {
   char *res = (char *)calloc(1000, sizeof(char));
-  if (dev->address_bits == 64) {
-    snprintf(res, 1000, "vortex-riscv64-unknown-unknown-elf");
-  } else {
-    snprintf(res, 1000, "vortex-riscv32-unknown-unknown-elf");
-  }
+  vortex_device_data_t *dd = (vortex_device_data_t *)dev->data;
+  uint64_t tfu = (dd != NULL) ? dd->tfu : 0;
+  /* Cached programs differ with the TFU features and library (vortex_tfu_init). */
+  snprintf(res, 1000, "vortex-riscv%u-unknown-unknown-elf%s%s%s",
+           dev->address_bits == 64 ? 64u : 32u,
+           tfu ? "-tfu" : "",
+           (tfu & VX_ISA_TFU_RCP_FAST) ? "-rcp" : "",
+           (tfu & VX_ISA_TFU_RSQRT_FAST) ? "-rsqrt" : "");
   return res;
 }
 
@@ -715,6 +798,7 @@ pocl_vortex_init (unsigned j, cl_device_id dev, const char* parameters)
     return vortex_init_fail(vx_device, dd, CL_DEVICE_NOT_FOUND);
   }
   dd->isa_flags = isa_flags;
+  dd->tfu = vortex_tfu_init (isa_flags);
 
   cl_int caps_err = vortex_isa_check(isa_flags, is_64bit);
   if (caps_err == CL_SUCCESS)
@@ -827,8 +911,15 @@ pocl_vortex_init (unsigned j, cl_device_id dev, const char* parameters)
   dev->llvm_target_triplet = is_64bit ? "riscv64-unknown-unknown-elf" : "riscv32-unknown-unknown-elf";
   dev->llvm_abi = is_64bit ? "lp64d" : "ilp32f";
   dev->llvm_cpu = is_64bit ? "generic-rv64" : "generic-rv32";
-  dev->kernellib_name = is_64bit ? "kernel-riscv64" : "kernel-riscv32";
-  dev->kernellib_fallback_name = NULL;
+  /* On a TFU device, the library's TFU variant (lib/kernel/vortex/CMakeLists.txt);
+   * the default one if it is not installed. */
+  if (dd->tfu) {
+    dev->kernellib_name = is_64bit ? "kernel-riscv64-tfu" : "kernel-riscv32-tfu";
+    dev->kernellib_fallback_name = is_64bit ? "kernel-riscv64" : "kernel-riscv32";
+  } else {
+    dev->kernellib_name = is_64bit ? "kernel-riscv64" : "kernel-riscv32";
+    dev->kernellib_fallback_name = NULL;
+  }
   dev->kernellib_subdir = "vortex";
   dev->device_aux_functions = vortex_native_device_aux_funcs;
 
@@ -1020,6 +1111,12 @@ int pocl_vortex_post_build_program (cl_program program, cl_uint device_i) {
       result = CL_BUILD_PROGRAM_FAILURE;
       break;
     }
+    /* Before run_passes inlines the kernel library into the kernels. */
+    uint64_t tfu_rates = vortex_tfu_rates (ddata->tfu, program);
+    if (ddata->tfu)
+      vortex_tfu_lower (program->llvm_irs[device_i],
+                        (tfu_rates & VX_ISA_TFU_RCP_FAST) != 0,
+                        (tfu_rates & VX_ISA_TFU_RSQRT_FAST) != 0);
     result = pocl_llvm_run_passes_on_program (program, device_i);
     if (result != 0)
       break;
@@ -1069,7 +1166,13 @@ int pocl_vortex_post_build_program (cl_program program, cl_uint device_i) {
 
     result = compile_vortex_program(sz_program_vxbin,
                                     program->llvm_irs[device_i],
-                                    slot);
+                                    slot,
+                                    /* The final compile takes its target
+                                     * features from the command line. */
+                                    ddata->tfu ? "-Xclang -target-feature "
+                                                 "-Xclang +xvortextfu"
+                                               : NULL,
+                                    vortex_tfu_recip (tfu_rates));
     if (result != 0)
       break;
     /* Mark the slot only on a successful build so a failed compile

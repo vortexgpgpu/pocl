@@ -13,6 +13,8 @@
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/LegacyPassManager.h"
@@ -334,8 +336,122 @@ int vortex_module_uses_atomics(void* llvm_module) {
   return 0;
 }
 
+/* Replaces the body of the kernel library helper Name (tfu_math.cl) with
+ * Build(B, args). */
+template <typename BuildFn>
+static void vortex_tfu_set_body(llvm::Module *M, const char *Name,
+                                BuildFn Build) {
+  llvm::Function *F = M->getFunction(Name);
+  if (F == nullptr || F->isDeclaration())
+    return;
+  F->deleteBody();
+  F->setLinkage(llvm::GlobalValue::ExternalLinkage);
+  llvm::BasicBlock *BB = llvm::BasicBlock::Create(M->getContext(), "", F);
+  llvm::IRBuilder<> B(BB);
+  llvm::SmallVector<llvm::Value *, 2> Args;
+  for (llvm::Argument &A : F->args())
+    Args.push_back(&A);
+  B.CreateRet(Build(B, Args));
+}
+
+void vortex_tfu_lower(void* llvm_module, int rcp_fast, int rsqrt_fast) {
+  llvm::Module *M = reinterpret_cast<llvm::Module *>(llvm_module);
+  if (M == nullptr)
+    return;
+
+  /* 1. The kernel library's f32 math functions are compiled code: clang's
+   * fast-math flags on a call to them do not reach the operations inside, so
+   * -cl-fast-relaxed-math would leave them all off the TFU. A scalar f32 call
+   * that carries afn becomes the LLVM intrinsic, with the call's flags, which
+   * xvortextfu lowers to the TFU (rsqrt as 1 / sqrt). OpenCL 1.2's
+   * -cl-fast-relaxed-math and -cl-unsafe-math-optimizations waive these
+   * functions' accuracy (OpenCL 1.2 §5.6.4.2). A call without afn, as in every
+   * default build, is left alone. */
+  static const struct {
+    const char *name;
+    llvm::Intrinsic::ID id; /* not_intrinsic: rsqrt */
+  } builtins[] = {
+      {"exp", llvm::Intrinsic::exp},     {"exp2", llvm::Intrinsic::exp2},
+      {"exp10", llvm::Intrinsic::exp10}, {"log", llvm::Intrinsic::log},
+      {"log2", llvm::Intrinsic::log2},   {"log10", llvm::Intrinsic::log10},
+      {"sin", llvm::Intrinsic::sin},     {"cos", llvm::Intrinsic::cos},
+      {"tanh", llvm::Intrinsic::tanh},   {"sqrt", llvm::Intrinsic::sqrt},
+      {"rsqrt", llvm::Intrinsic::not_intrinsic},
+  };
+  for (const auto &b : builtins) {
+    /* The mangled scalar overload, as called, or renamed by _builtin_renames.h. */
+    for (const char *prefix : {"", "_cl_"}) {
+      std::string base = std::string(prefix) + b.name;
+      std::string mangled = "_Z" + std::to_string(base.size()) + base + "f";
+      llvm::Function *F = M->getFunction(mangled);
+      if (F == nullptr)
+        continue;
+      llvm::SmallVector<llvm::CallInst *, 8> calls;
+      for (llvm::User *U : F->users()) {
+        auto *CI = llvm::dyn_cast<llvm::CallInst>(U);
+        if (CI != nullptr && CI->getCalledFunction() == F &&
+            CI->arg_size() == 1 && CI->getType()->isFloatTy() &&
+            CI->getFastMathFlags().approxFunc())
+          calls.push_back(CI);
+      }
+      for (llvm::CallInst *CI : calls) {
+        llvm::IRBuilder<> B(CI);
+        B.setFastMathFlags(CI->getFastMathFlags());
+        llvm::Value *X = CI->getArgOperand(0);
+        llvm::Value *R;
+        if (b.id == llvm::Intrinsic::not_intrinsic)
+          R = B.CreateFDiv(llvm::ConstantFP::get(X->getType(), 1.0),
+                           B.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, X));
+        else
+          R = B.CreateUnaryIntrinsic(b.id, X);
+        CI->replaceAllUsesWith(R);
+        CI->eraseFromParent();
+      }
+    }
+  }
+
+  /* 2. The kernel library's divide and rsqrt helpers (tfu_math.cl), which
+   * native_*, half_* and rsqrt call: the TFU form where the device's
+   * rates allow it, else the IEEE operation they already hold. The divide
+   * carries the flags LLVM's rcp lowering asks for (arcp, ninf; divf
+   * estimates), which scales a tiny or huge divisor; rsqrt is 1 / sqrt with
+   * arcp (sqrtf estimates), which prescales a subnormal x. */
+  if (rcp_fast)
+    vortex_tfu_set_body(M, "__vx_fdiv_fast", [](llvm::IRBuilder<> &B, auto &A) {
+      llvm::FastMathFlags FMF;
+      FMF.setAllowReciprocal();
+      FMF.setNoInfs();
+      FMF.setApproxFunc();
+      B.setFastMathFlags(FMF);
+      return B.CreateFDiv(A[0], A[1]);
+    });
+  if (rsqrt_fast)
+    vortex_tfu_set_body(M, "__vx_rsqrt_fast", [](llvm::IRBuilder<> &B, auto &A) {
+      llvm::FastMathFlags FMF;
+      FMF.setAllowReciprocal();
+      FMF.setApproxFunc();
+      B.setFastMathFlags(FMF);
+      return B.CreateFDiv(
+          llvm::ConstantFP::get(B.getFloatTy(), 1.0),
+          B.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, A[0]));
+    });
+
+  /* 3. Every sqrt (fast-math code's, and steps 1 and 2's) loses afn, so it
+   * stays fsqrt.s: LLVM would lower an afn sqrt to x * rsqrt(x) with integer
+   * fixups. 1 / sqrt still becomes the TFU's rsqrt, for which LLVM reads only
+   * the divide's arcp. setFastMathFlags cannot clear a flag (it ORs). */
+  for (llvm::Function &F : *M) {
+    if (F.getIntrinsicID() != llvm::Intrinsic::sqrt)
+      continue;
+    for (llvm::User *U : F.users())
+      if (auto *CI = llvm::dyn_cast<llvm::CallInst>(U))
+        CI->setHasApproxFunc(false);
+  }
+}
+
 int compile_vortex_program(char* sz_program_vxbin, void* llvm_module,
-                           unsigned module_slot) {
+                           unsigned module_slot, const char* extra_cflags,
+                           const char* recip_estimates) {
   int err;
 
   const char* llvm_install_path = getenv("LLVM_PREFIX");
@@ -351,6 +467,10 @@ int compile_vortex_program(char* sz_program_vxbin, void* llvm_module,
   if (build_cflags == "") {
     POCL_MSG_ERR("'POCL_VORTEX_CFLAGS' need to be set\n");
     return -1;
+  }
+  if (extra_cflags != nullptr) {
+    build_cflags += " ";
+    build_cflags += extra_cflags;
   }
 
   std::string build_ldflags = pocl_get_string_option ("POCL_VORTEX_LDFLAGS", "");
@@ -416,6 +536,15 @@ int compile_vortex_program(char* sz_program_vxbin, void* llvm_module,
    * clones in-module callees; verify the result before it reaches codegen. */
   if (vortex_verify_module(module, "after processKernels"))
     return -1;
+
+  /* Set on every function, as clang's -mrecip= would: kernels, the kernel
+   * library and SPIR-V input alike. The kernel library is inlined by now, but a
+   * callee that stays a call is lowered under its own attributes. */
+  if (recip_estimates != nullptr) {
+    for (llvm::Function &F : *module)
+      if (!F.isDeclaration())
+        F.addFnAttr("reciprocal-estimates", recip_estimates);
+  }
 
   // Emit the per-kernel KMU entry stubs + trampolines into a generated C
   // file, compiled alongside the kernel bitcode below.

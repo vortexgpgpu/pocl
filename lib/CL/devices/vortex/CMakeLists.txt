@@ -58,6 +58,10 @@ if(VORTEX_HAS_ENQUEUE_COMMANDS)
   target_compile_definitions(pocl-devices-vortex PRIVATE VORTEX_HAS_ENQUEUE_COMMANDS=1)
 endif()
 
+if(VORTEX_LLVM_HAS_TFU)
+  target_compile_definitions(pocl-devices-vortex PRIVATE VORTEX_LLVM_HAS_TFU=1)
+endif()
+
 # vortex_utils.cc references LLVM_PREFIX and LLVM_OBJDUMP as preprocessor
 # macros; expose them via compile definitions instead of patching upstream
 # cmake/LLVM.cmake.

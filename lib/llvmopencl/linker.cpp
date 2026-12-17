@@ -713,6 +713,38 @@ static void replaceIntrinsics(llvm::Module *Program, const llvm::Module *Lib,
     Intrin->eraseFromParent();
   }
 }
+
+// SPIR-V input calls the OpenCL builtins by their plain mangled names
+// (_Z10native_cosf), while the kernel library defines them under the names
+// _builtin_renames.h gives them (_Z14_cl_native_cosf). A library without a
+// SPIR wrapper (Vortex) has nothing under the plain name: point such a
+// declaration at the renamed definition where the two function types are the
+// same, which holds for scalar arguments; others are left undefined.
+static void resolveRenamedBuiltins(llvm::Module *Program,
+                                   const llvm::Module *Lib) {
+  llvm::SmallVector<llvm::Function *> Decls;
+  for (llvm::Function &F : *Program)
+    if (F.isDeclaration() && F.getName().starts_with("_Z") &&
+        Lib->getFunction(F.getName()) == nullptr)
+      Decls.push_back(&F);
+  for (llvm::Function *F : Decls) {
+    llvm::StringRef Rest = F->getName().drop_front(2);
+    unsigned Len;
+    if (Rest.consumeInteger(10, Len) || Len == 0 || Len > Rest.size())
+      continue;
+    std::string Renamed =
+        "_Z" + std::to_string(Len + 4) + "_cl_" + Rest.str();
+    const llvm::Function *Def = Lib->getFunction(Renamed);
+    if (Def == nullptr || Def->getFunctionType() != F->getFunctionType())
+      continue;
+    if (llvm::Function *Existing = Program->getFunction(Renamed)) {
+      F->replaceAllUsesWith(Existing);
+      F->eraseFromParent();
+    } else {
+      F->setName(Renamed);
+    }
+  }
+}
 }
 
 using namespace pocl;
@@ -734,6 +766,8 @@ int link(llvm::Module *Program, const llvm::Module *Lib, std::string &Log,
   }
 
   llvm::Module::iterator FI, FE;
+
+  resolveRenamedBuiltins(Program, Lib);
 
   // assign names to all functions
   for (FI = Program->begin(), FE = Program->end(); FI != FE; FI++) {
