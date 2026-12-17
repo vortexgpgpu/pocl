@@ -60,6 +60,9 @@ foreach(FN cos divide exp exp2 exp10 log log2 log10 powr recip rsqrt sin sqrt ta
   list(APPEND KERNEL_SOURCES "half_${FN}.cl")
 endforeach()
 
+# The generic list has no lgamma_r either.
+list(APPEND KERNEL_SOURCES "vortex/lgamma_r.cl")
+
 # wait_group_events must be a real work-group barrier here: a Vortex work-group
 # spans multiple hardware warps, so the generic empty stub (sound only for the
 # work-item-loop model) lets non-copying warps read the data early.

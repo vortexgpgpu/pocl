@@ -714,6 +714,14 @@ static void replaceIntrinsics(llvm::Module *Program, const llvm::Module *Lib,
   }
 }
 
+static bool isFinalLinkFunction(cl_device_id ClDev, llvm::StringRef Name) {
+  const char **Func = ClDev->final_link_functions;
+  for (; Func != nullptr && *Func != nullptr; ++Func)
+    if (Name == *Func)
+      return true;
+  return false;
+}
+
 // SPIR-V input calls the OpenCL builtins by their plain mangled names
 // (_Z10native_cosf), while the kernel library defines them under the names
 // _builtin_renames.h gives them (_Z14_cl_native_cosf). A library without a
@@ -869,6 +877,7 @@ int link(llvm::Module *Program, const llvm::Module *Lib, std::string &Log,
            // compile_vortex_program(); they are intentionally unresolved
            // in the OpenCL BC link.
            !F->getName().starts_with("vx_") &&
+           !isFinalLinkFunction(ClDev, F->getName()) &&
            F->getName() != BARRIER_FUNCTION_NAME &&
            F->getName() != "__pocl_local_mem_alloca" &&
            F->getName() != "__pocl_work_group_alloca")) {

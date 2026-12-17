@@ -246,6 +246,20 @@ static cl_bool vortex_available = CL_TRUE;
 
 static const char *vortex_native_device_aux_funcs[] = {NULL};
 
+/* The libm functions behind the kernel library's __builtin_* calls that have no
+ * LLVM intrinsic. compile_vortex_program links them from POCL_VORTEX_LDFLAGS'
+ * libm, as it does those behind the intrinsics (llvm.sin.f32 -> sinf). */
+#define VX_LIBM(fn) #fn, #fn "f"
+static const char *vortex_final_link_funcs[]
+  = { VX_LIBM (acosh),  VX_LIBM (asinh),     VX_LIBM (atanh),
+      VX_LIBM (cbrt),   VX_LIBM (erf),       VX_LIBM (erfc),
+      VX_LIBM (expm1),  VX_LIBM (fdim),      VX_LIBM (hypot),
+      VX_LIBM (ilogb),  VX_LIBM (lgamma),    VX_LIBM (log1p),
+      VX_LIBM (logb),   VX_LIBM (modf),      VX_LIBM (nextafter),
+      VX_LIBM (remquo), VX_LIBM (remainder), VX_LIBM (tgamma),
+      "lgamma_r",       "lgammaf_r",         NULL };
+#undef VX_LIBM
+
 /* ---- Device capability gate ------------------------------------------------
  * This driver is not ISA-agnostic: it compiles kernels for a fixed RISC-V target,
  * links a kernel library that emits raw AMO instructions (lib/kernel/vortex/
@@ -922,6 +936,7 @@ pocl_vortex_init (unsigned j, cl_device_id dev, const char* parameters)
   }
   dev->kernellib_subdir = "vortex";
   dev->device_aux_functions = vortex_native_device_aux_funcs;
+  dev->final_link_functions = vortex_final_link_funcs;
 
   /* Image support is served in software: the read/write_image + get_image_*
    * builtins are compiled into the Vortex kernel library, and the six image

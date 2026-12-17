@@ -1245,6 +1245,11 @@ struct _cl_device_id {
      process. */
   const char **device_aux_functions;
 
+  /* Functions that the device's final link provides (its C math library), so
+     that the kernel library may call them without defining them. A
+     NULL-terminated list, or NULL. */
+  const char **final_link_functions;
+
   /* semicolon separated list of builtin kernels*/
   char *builtin_kernel_list;
   unsigned num_builtin_kernels;
