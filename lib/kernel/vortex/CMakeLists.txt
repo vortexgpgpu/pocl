@@ -121,7 +121,7 @@ separate_arguments(DEVICE_CL_FLAGS)
 
 # Build 32-bit kernel bitcode if VORTEX_PATH_32 is set and valid.
 if(DEFINED VORTEX_PATH_32 AND EXISTS "${VORTEX_PATH_32}/kernel/include")
-    set(CLANG_FLAGS "-ffreestanding" "-target" "${LLVM_TARGET_32}" "-march=${TARGET_MARCH_32}" "-emit-llvm" "-DPOCL_DEVICE_ADDRESS_BITS=32" "-I${VORTEX_PATH_32}/kernel/include")
+    set(CLANG_FLAGS "-ffreestanding" "-target" "${LLVM_TARGET_32}-unknown-unknown-elf" "-march=${TARGET_MARCH_32}" "-emit-llvm" "-DPOCL_DEVICE_ADDRESS_BITS=32" "-I${VORTEX_PATH_32}/kernel/include")
     make_kernel_bc(KERNEL_BC_32 "${LLVM_TARGET_32}" "VX32-BCs" 0 0 0 ${KERNEL_SOURCES})
     if(VORTEX_LLVM_HAS_TFU)
         list(APPEND CLANG_FLAGS ${TFU_CLANG_FLAGS})
@@ -135,7 +135,7 @@ endif()
 
 # Build 64-bit kernel bitcode if VORTEX_PATH_64 is set and valid.
 if(DEFINED VORTEX_PATH_64 AND EXISTS "${VORTEX_PATH_64}/kernel/include")
-    set(CLANG_FLAGS "-ffreestanding" "-target" "${LLVM_TARGET_64}" "-march=${TARGET_MARCH_64}" "-emit-llvm" "-DPOCL_DEVICE_ADDRESS_BITS=64" "-I${VORTEX_PATH_64}/kernel/include")
+    set(CLANG_FLAGS "-ffreestanding" "-target" "${LLVM_TARGET_64}-unknown-unknown-elf" "-march=${TARGET_MARCH_64}" "-emit-llvm" "-DPOCL_DEVICE_ADDRESS_BITS=64" "-I${VORTEX_PATH_64}/kernel/include")
     make_kernel_bc(KERNEL_BC_64 "${LLVM_TARGET_64}" "VX64-BCs" 0 0 0 ${KERNEL_SOURCES})
     if(VORTEX_LLVM_HAS_TFU)
         list(APPEND CLANG_FLAGS ${TFU_CLANG_FLAGS})
