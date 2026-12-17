@@ -228,6 +228,10 @@ static bool createArgumentsBuffer(llvm::Function *function, llvm::Module *module
     if (!llvm::isa<llvm::AllocaInst>(instr))
       instr->setMetadata("vortex.uniform", MDS);
 
+    // SPIR-V kernels keep __local in its own address space.
+    if (Arg->getType() != ArgType)
+      Arg = Builder.CreateAddrSpaceCast(Arg, ArgType);
+
     OldArg.replaceAllUsesWith(Arg);
     arg_idx += 1;
   }
