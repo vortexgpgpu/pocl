@@ -54,10 +54,12 @@ POP_COMPILER_DIAGS
 #include "pocl_spir.h"
 #include "pocl_util.h"
 
+#include <cstring>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -67,6 +69,7 @@ POP_COMPILER_DIAGS
 #include <LLVMSPIRVLib.h>
 #endif
 
+#include "spirv.hh"
 #include "spirv_parser.hh"
 
 #ifdef USE_LLVM_SPIRV_TARGET
@@ -135,6 +138,26 @@ static bool getMaxSpirvVersion(pocl_version_t &MaxVersion,
 
 #ifdef HAVE_LLVM_SPIRV_LIB
 
+#ifdef LLVM_SPIRV_LIB_HAS_ERROR_MODE
+// The translator calls exit() on an error unless this is set to Ignore, which
+// makes it return the error. An exit() from inside an OpenCL call runs the
+// application's exit handlers while its callers may hold locks that the
+// handlers need. The declarations are those of the library's SPIRVDebug.h,
+// which it does not install, and of a function that LLVMSPIRVLib.h declares
+// under a macro of the library.
+namespace SPIRV {
+enum class SPIRVDbgErrorHandlingKinds { Abort, Exit, Ignore };
+extern SPIRVDbgErrorHandlingKinds SPIRVDbgError;
+bool convertSpirv(std::istream &IS, std::ostream &OS, std::string &ErrMsg,
+                  bool FromText, bool ToText);
+} // namespace SPIRV
+
+static const bool SpirvErrorsReturn = [] {
+  SPIRV::SPIRVDbgError = SPIRV::SPIRVDbgErrorHandlingKinds::Ignore;
+  return true;
+}();
+#endif
+
 static std::map<std::string, SPIRV::ExtensionID> SPVExtMap = {
 #define EXT(X) {#X, SPIRV::ExtensionID::X},
 #include <LLVMSPIRVExtensions.inc>
@@ -200,6 +223,124 @@ SPIRV::TranslatorOpts setupTranslOpts(const std::string &SupportedSPVExts,
   SPIRV::TranslatorOpts Opts(TargetVersionEnum, EnabledExts);
   return Opts;
 }
+
+// Whether the translator knows the extended instruction set Name. Reading a
+// module, it records an error for an unknown set but continues, and an
+// instruction of that set then makes it dereference a missing map entry. So ask
+// it about a module with nothing but the import.
+static bool isKnownInstructionSet(const std::string &Name) {
+#ifdef LLVM_SPIRV_LIB_HAS_ERROR_MODE
+  auto Instr = [](spv::Op Op, size_t NumWords) {
+    return static_cast<uint32_t>(NumWords << spv::WordCountShift) |
+           static_cast<uint32_t>(Op);
+  };
+  size_t NameWords = Name.size() / sizeof(uint32_t) + 1;
+  std::vector<uint32_t> Words = {spv::MagicNumber,
+                                 0x00010000 /*version*/,
+                                 0 /*generator*/,
+                                 2 /*bound*/,
+                                 0 /*schema*/,
+                                 Instr(spv::Op::OpExtInstImport, 2 + NameWords),
+                                 1 /*id*/};
+  size_t NamePos = Words.size();
+  Words.resize(NamePos + NameWords);
+  std::memcpy(&Words[NamePos], Name.data(), Name.size());
+  Words.insert(Words.end(),
+               {Instr(spv::Op::OpMemoryModel, 3),
+                static_cast<uint32_t>(spv::AddressingModel::Physical32),
+                static_cast<uint32_t>(spv::MemoryModel::OpenCL)});
+
+  std::stringstream In(std::string(reinterpret_cast<const char *>(Words.data()),
+                                   Words.size() * sizeof(uint32_t)));
+  std::stringstream Out;
+  std::string Error;
+  SPIRV::convertSpirv(In, Out, Error, /*FromText=*/false, /*ToText=*/false);
+  return Error.find("InvalidBuiltinSetName") == std::string::npos;
+#else
+  return true; // the translator exits on an unknown one
+#endif
+}
+
+// Lists what the SPIR-V module declares and cannot have, as errors for the
+// build log: extensions that are not in SupportedSPVExts ("+SPV_A,+SPV_B"), and
+// extended instruction sets that the translator does not know. An instruction
+// of a set that is not imported at all is an error too.
+static std::string
+findUnsupportedDeclarations(const std::string &Spirv,
+                            const std::string &SupportedSPVExts) {
+  constexpr size_t HeaderWords = 5;
+  std::vector<uint32_t> Words(Spirv.size() / sizeof(uint32_t));
+  std::memcpy(Words.data(), Spirv.data(), Words.size() * sizeof(uint32_t));
+
+  std::string Errors;
+  std::set<uint32_t> SetIds; // imported, or reported
+  for (size_t Pos = HeaderWords; Pos < Words.size();) {
+    uint32_t NumWords = Words[Pos] >> spv::WordCountShift;
+    auto Op = static_cast<spv::Op>(Words[Pos] & spv::OpCodeMask);
+    if (NumWords == 0 || NumWords > Words.size() - Pos)
+      break;
+    if (Op == spv::Op::OpExtInst && NumWords > 3) {
+      uint32_t SetId = Words[Pos + 3];
+      if (SetIds.insert(SetId).second)
+        Errors += "error: SPIR-V extended instruction set id " +
+                  std::to_string(SetId) + " is used but not imported\n";
+    }
+    if (Op != spv::Op::OpExtension && Op != spv::Op::OpExtInstImport) {
+      Pos += NumWords;
+      continue;
+    }
+    // Like the translator, read the string up to its null character, wherever
+    // the word count of the instruction ends.
+    size_t NamePos = Pos + (Op == spv::Op::OpExtension ? 1 : 2);
+    if (NamePos >= Words.size())
+      break;
+    const char *Text = reinterpret_cast<const char *>(&Words[NamePos]);
+    std::string Name(
+        Text, strnlen(Text, (Words.size() - NamePos) * sizeof(uint32_t)));
+    if (Op == spv::Op::OpExtInstImport)
+      SetIds.insert(Words[Pos + 1]);
+    Pos = NamePos + Name.size() / sizeof(uint32_t) + 1;
+
+    if (Op == spv::Op::OpExtInstImport) {
+      if (!isKnownInstructionSet(Name))
+        Errors +=
+            "error: unknown SPIR-V extended instruction set " + Name + "\n";
+    } else if (("," + SupportedSPVExts + ",").find(",+" + Name + ",") ==
+               std::string::npos) {
+      Errors += "error: the device does not support the SPIR-V extension " +
+                Name + "\n";
+    }
+  }
+  return Errors;
+}
+
+// Translates a SPIR-V module to LLVM IR. On failure, returns false with the
+// reason in Errors. The translator does not validate its input: what it makes
+// of a broken module may be broken IR, which Verify rejects.
+static bool readSpirvModule(llvm::LLVMContext &LLVMCtx,
+                            const SPIRV::TranslatorOpts &Opts,
+                            const std::string &Spirv,
+                            const std::string &SupportedSPVExts, bool Verify,
+                            llvm::Module *&Mod, std::string &Errors) {
+  Errors = findUnsupportedDeclarations(Spirv, SupportedSPVExts);
+  if (!Errors.empty())
+    return false;
+
+  std::stringstream InputSS(Spirv);
+  if (!readSpirv(LLVMCtx, Opts, InputSS, Mod, Errors))
+    return false;
+
+  llvm::raw_string_ostream OS(Errors);
+  bool BrokenDebugInfo = false;
+  if (Verify && llvm::verifyModule(*Mod, &OS, &BrokenDebugInfo)) {
+    OS.flush();
+    Errors.insert(0, "the SPIR-V module translates to invalid LLVM IR:\n");
+    delete Mod;
+    Mod = nullptr;
+    return false;
+  }
+  return true;
+}
 #endif
 
 /* max number of lines in output of 'llvm-spirv --spec-const-info' */
@@ -245,14 +386,21 @@ int pocl_regen_spirv_binary(cl_program Program, cl_uint DeviceI) {
   llvm::LLVMContext LLVMCtx;
   std::string Errors;
   std::string InputS((char *)Program->program_il, Program->program_il_size);
-  std::stringstream InputSS(InputS);
   llvm::Module *Mod = nullptr;
   char *Content = nullptr;
   uint64_t ContentSize = 0;
 
-  if (!readSpirv(LLVMCtx, Opts, InputSS, Mod, Errors)) {
+  // The Vortex driver refuses invalid IR after linking in any case. The other
+  // drivers may get by with it, for instance in a function no kernel calls.
+  bool Verify = strcmp(Device->ops->device_name, "vortex") == 0;
+  if (!readSpirvModule(LLVMCtx, Opts, InputS,
+                       Device->supported_spirv_extensions, Verify, Mod,
+                       Errors)) {
     POCL_MSG_ERR("LLVMSPIRVLib failed to read SPIR-V with errors:\n%s\n",
                  Errors.c_str());
+    Errors += "\n";
+    pocl_append_to_buildlog(Program, DeviceI, strdup(Errors.c_str()),
+                            Errors.size());
     return CL_INVALID_BINARY;
   }
   std::string OutputBC;
@@ -562,12 +710,13 @@ static int convertBCorSPV(char *InputPath,
       ContentSize = 0;
     }
 
-    std::stringstream InputSS(InputS);
     Mod = nullptr;
 
     // TODO maybe use context from program ?
-    if (!readSpirv(LLVMCtx, Opts, InputSS, Mod, Errors)) {
-      BuildLog->append("LLVMSPIRVLib: Write failed with errors:\n");
+    if (!readSpirvModule(LLVMCtx, Opts, InputS, SPVExtensions,
+                         /*Verify=*/false, Mod, Errors)) {
+      r = -1;
+      BuildLog->append("LLVMSPIRVLib: failed to read SPIR-V with errors:\n");
       BuildLog->append(Errors.c_str());
       goto FINISHED;
     }
@@ -590,12 +739,14 @@ static int convertBCorSPV(char *InputPath,
       Mod = parseModuleIR(InputPath, &LLVMCtx);
     }
     if (Mod == nullptr) {
+      r = -1;
       BuildLog->append("ConvertBC2SPIRV: failed to parse input module\n");
       goto FINISHED;
     }
 
     // TODO maybe use context from program ?
     if (!writeSpirv(Mod, Opts, SS, Errors)) {
+      r = -1;
       BuildLog->append("LLVMSPIRVLib: writeSPIRV failed with errors:\n");
       BuildLog->append(Errors.c_str());
       goto FINISHED;

@@ -418,6 +418,13 @@ if(LLVM_SPIRV_INCLUDEDIR AND LLVM_SPIRV_LIB)
     message(STATUS "ran libLLVMSPIRV test, result: ${LIBLLVMSPIRV_MAXVER_RUN_OUTPUT}")
     set(HAVE_LLVM_SPIRV_LIB 1)
     set(LLVM_SPIRV_LIB_MAXVER ${LIBLLVMSPIRV_MAXVER_RUN_OUTPUT})
+    try_compile(LLVM_SPIRV_LIB_HAS_ERROR_MODE
+                "${CMAKE_BINARY_DIR}" "${CMAKE_SOURCE_DIR}/cmake/SPIRVLibErrors.cc"
+                LINK_LIBRARIES "${LLVM_SPIRV_LIB}" "${LLVM_LDFLAGS}" "${LLVM_LIBS}" "${LLVM_SYSLIBS}"
+                ${LINK_OPTS})
+    if(NOT LLVM_SPIRV_LIB_HAS_ERROR_MODE)
+      message(WARNING "libLLVMSPIRV does not export SPIRVDbgError: an invalid SPIR-V module will end the host process")
+    endif()
   else()
     message(STATUS "failed to compile ${LIBLLVMSPIRV_MAXVER_COMPILE_RESULT} / run ${LIBLLVMSPIRV_MAXVER_RUN_RESULT} libLLVMSPIRV test")
     message(STATUS "compile output: ${LIBLLVMSPIRV_MAXVER_COMP_OUTPUT}")
