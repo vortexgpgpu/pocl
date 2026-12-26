@@ -25,11 +25,16 @@
 
 include("bitcode_rules")
 
+# Vortex's FPU computes on the x registers (Zfinx; Zdinx on RV64): there are
+# no f registers, and the ABI is ilp32 / lp64. The library is bitcode, compiled
+# with the program for the device's register count.
 set(LLVM_TARGET_64 riscv64)
-set(TARGET_MARCH_64 rv64imafd)
+set(TARGET_MARCH_64 rv64ima_zdinx)
+set(TARGET_ABI_64 lp64)
 
 set(LLVM_TARGET_32 riscv32)
-set(TARGET_MARCH_32 rv32imaf)
+set(TARGET_MARCH_32 rv32ima_zfinx)
+set(TARGET_ABI_32 ilp32)
 
 set(KERNEL_SOURCES ${SOURCES_GENERIC})
 
@@ -122,7 +127,7 @@ separate_arguments(DEVICE_CL_FLAGS)
 
 # Build 32-bit kernel bitcode if VORTEX_PATH_32 is set and valid.
 if(DEFINED VORTEX_PATH_32 AND EXISTS "${VORTEX_PATH_32}/kernel/include")
-    set(CLANG_FLAGS "-ffreestanding" "-target" "${LLVM_TARGET_32}-unknown-unknown-elf" "-march=${TARGET_MARCH_32}" "-emit-llvm" "-DPOCL_DEVICE_ADDRESS_BITS=32" "-I${VORTEX_PATH_32}/kernel/include")
+    set(CLANG_FLAGS "-ffreestanding" "-target" "${LLVM_TARGET_32}-unknown-unknown-elf" "-march=${TARGET_MARCH_32}" "-mabi=${TARGET_ABI_32}" "-emit-llvm" "-DPOCL_DEVICE_ADDRESS_BITS=32" "-I${VORTEX_PATH_32}/kernel/include")
     make_kernel_bc(KERNEL_BC_32 "${LLVM_TARGET_32}" "VX32-BCs" 0 0 0 ${KERNEL_SOURCES})
     if(VORTEX_LLVM_HAS_TFU)
         list(APPEND CLANG_FLAGS ${TFU_CLANG_FLAGS})
@@ -136,7 +141,7 @@ endif()
 
 # Build 64-bit kernel bitcode if VORTEX_PATH_64 is set and valid.
 if(DEFINED VORTEX_PATH_64 AND EXISTS "${VORTEX_PATH_64}/kernel/include")
-    set(CLANG_FLAGS "-ffreestanding" "-target" "${LLVM_TARGET_64}-unknown-unknown-elf" "-march=${TARGET_MARCH_64}" "-emit-llvm" "-DPOCL_DEVICE_ADDRESS_BITS=64" "-I${VORTEX_PATH_64}/kernel/include")
+    set(CLANG_FLAGS "-ffreestanding" "-target" "${LLVM_TARGET_64}-unknown-unknown-elf" "-march=${TARGET_MARCH_64}" "-mabi=${TARGET_ABI_64}" "-emit-llvm" "-DPOCL_DEVICE_ADDRESS_BITS=64" "-I${VORTEX_PATH_64}/kernel/include")
     make_kernel_bc(KERNEL_BC_64 "${LLVM_TARGET_64}" "VX64-BCs" 0 0 0 ${KERNEL_SOURCES})
     if(VORTEX_LLVM_HAS_TFU)
         list(APPEND CLANG_FLAGS ${TFU_CLANG_FLAGS})

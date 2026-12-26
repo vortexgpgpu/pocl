@@ -83,6 +83,10 @@ typedef struct {
    * 0 when this pocl's LLVM lacks xvortextfu. */
   uint64_t tfu;
 
+  /* x registers per thread (VX_CAPS_NUM_RV_REGS): 32, or 64 to 256 through the
+   * register windows. Kernels are compiled for it (vortex_max_regs_cflags). */
+  uint64_t rv_regs;
+
   size_t ctx_refcount;
 
   /* Per-device code-region slot pool. Each live program links its device
@@ -270,8 +274,8 @@ static const char *vortex_final_link_funcs[]
  * decision is keyed off it, in two tiers:
  *
  *   fatal    -- the device cannot run *any* kernel this driver would emit: an XLEN
- *               mismatch, a missing base extension (I/M/F, plus D under the RV64
- *               lp64d ABI), or a pervasive extension that the configured build flags
+ *               mismatch, a missing base extension (I/M/Zfinx, plus Zdinx on RV64,
+ *               the kernel library's ISA), or a pervasive extension that the configured build flags
  *               tell clang to spray through all code ('C', Zicond). Device init
  *               fails with a diagnostic rather than letting kernels trap at dispatch.
  *   gated    -- the device runs kernels, just not those using the missing feature:
@@ -313,6 +317,18 @@ static const char *vortex_final_link_funcs[]
 #define VX_ISA_TFU_RSQRT_FAST (1ull << (32 + 26))
 #endif
 
+/* The FPU on the x registers (VX_CAPS_ISA_FLAGS 32+27..28): Zfinx, and Zdinx on
+ * RV64. misa F/D stay clear. */
+#ifndef VX_ISA_EXT_ZFINX
+#define VX_ISA_EXT_ZFINX (1ull << (32 + 27))
+#endif
+#ifndef VX_ISA_EXT_ZDINX
+#define VX_ISA_EXT_ZDINX (1ull << (32 + 28))
+#endif
+#ifndef VX_CAPS_NUM_RV_REGS
+#define VX_CAPS_NUM_RV_REGS 0x17
+#endif
+
 /* Device XLEN encoded in VX_CAPS_ISA_FLAGS[31:30] (MISA MXL); VX_ISA_ARCH()
  * expands it to 32 / 64. */
 #define VORTEX_ISA_XLEN(flags) ((unsigned)VX_ISA_ARCH (flags))
@@ -330,11 +346,11 @@ typedef struct {
 static const vortex_isa_feature_t vortex_isa_features[] = {
   { VX_ISA_STD_I, "I", "base integer ISA" },
   { VX_ISA_STD_M, "M", "kernel code emits mul/div throughout (index math)" },
-  { VX_ISA_STD_F, "F", "single-precision float; the ilp32f/lp64d ABI passes "
-                       "floats in FP registers" },
-  /* D is fatal on RV64 only (the lp64d ABI passes doubles in FPRs); on RV32 the ABI
-   * is ilp32f and 'D' only gates double-precision codegen. Special-cased below. */
-  { VX_ISA_STD_D, "D", NULL },
+  { VX_ISA_EXT_ZFINX, "ZFINX", "single-precision float on the x registers; the "
+                               "kernels and the kernel library compute with it" },
+  /* Zdinx is fatal on RV64 only (the RV64 kernel library is built with it);
+   * RV32 has none. Special-cased below. */
+  { VX_ISA_EXT_ZDINX, "ZDINX", NULL },
   /* Gated, not fatal: see vortex_build_extensions / dev->local_mem_size / has_tex. */
   { VX_ISA_STD_A, "A", NULL },
   { VX_ISA_STD_C, "C", NULL },
@@ -391,8 +407,8 @@ vortex_isa_check (uint64_t isa_flags, int is_64bit)
       const vortex_isa_feature_t *f = &vortex_isa_features[i];
       const char *why = f->required_by;
 
-      if (why == NULL && is_64bit && f->bit == VX_ISA_STD_D)
-        why = "the lp64d ABI passes doubles in FP registers";
+      if (why == NULL && is_64bit && f->bit == VX_ISA_EXT_ZDINX)
+        why = "the RV64 kernel library computes doubles on the x registers";
       if (why == NULL || (isa_flags & f->bit))
         continue;
 
@@ -590,6 +606,19 @@ vortex_check_build_flags (uint64_t isa_flags, int is_64bit)
                      "using it will fail to build.\n", *p);
     }
 
+  /* Zfinx is pervasive: every float operation of the kernel is on x registers. A
+   * device without it traps at once; Zdinx only where a kernel uses a double. */
+  if (strstr (march, "_zfinx") != NULL && !(isa_flags & VX_ISA_EXT_ZFINX))
+    {
+      fprintf (stderr,
+               "pocl-vortex: POCL_VORTEX_CFLAGS requests Zfinx but the device does "
+               "not implement it -- device disabled.\n");
+      return CL_INVALID_DEVICE;
+    }
+  if (strstr (march, "_zdinx") != NULL && !(isa_flags & VX_ISA_EXT_ZDINX))
+    POCL_MSG_WARN ("Vortex: -march requests Zdinx which the device lacks; kernels "
+                   "using doubles will trap.\n");
+
   /* Zicond is pervasive as well: clang selects czero.eqz/nez for any select. */
   if (strstr (cflags, "+zicond") != NULL && !(isa_flags & VX_ISA_EXT_ZICOND))
     {
@@ -667,11 +696,11 @@ char* pocl_vortex_init_build(void *data) {
   uint64_t tfu = (dd != NULL) ? dd->tfu : 0;
   char flags[256];
 
-  /* M and F are mandatory (vortex_isa_check), so they are always present here. */
+  /* M and Zfinx are mandatory (vortex_isa_check), so they are always present here. */
   snprintf (flags, sizeof (flags),
-            "-target-feature +m -target-feature +f%s%s%s",
+            "-target-feature +m -target-feature +zfinx%s%s%s",
             (isa_flags & VX_ISA_STD_A) ? " -target-feature +a" : "",
-            (isa_flags & VX_ISA_STD_D) ? " -target-feature +d" : "",
+            (isa_flags & VX_ISA_EXT_ZDINX) ? " -target-feature +zdinx" : "",
             tfu ? " -target-feature +xvortextfu" : "");
   return strdup (flags);
 }
@@ -763,9 +792,11 @@ char * pocl_vortex_build_hash (cl_device_id dev)
   char *res = (char *)calloc(1000, sizeof(char));
   vortex_device_data_t *dd = (vortex_device_data_t *)dev->data;
   uint64_t tfu = (dd != NULL) ? dd->tfu : 0;
-  /* Cached programs differ with the TFU features and library (vortex_tfu_init). */
-  snprintf(res, 1000, "vortex-riscv%u-unknown-unknown-elf%s%s%s",
+  /* Cached programs differ with the TFU features and library (vortex_tfu_init),
+   * and with the register count they are compiled for. */
+  snprintf(res, 1000, "vortex-riscv%u-unknown-unknown-elf-r%u%s%s%s",
            dev->address_bits == 64 ? 64u : 32u,
+           (dd != NULL) ? (unsigned)dd->rv_regs : 32u,
            tfu ? "-tfu" : "",
            (tfu & VX_ISA_TFU_RCP_FAST) ? "-rcp" : "",
            (tfu & VX_ISA_TFU_RSQRT_FAST) ? "-rsqrt" : "");
@@ -813,6 +844,13 @@ pocl_vortex_init (unsigned j, cl_device_id dev, const char* parameters)
   }
   dd->isa_flags = isa_flags;
   dd->tfu = vortex_tfu_init (isa_flags);
+
+  /* A runtime that predates VX_CAPS_NUM_RV_REGS has 32. */
+  uint64_t rv_regs = 32;
+  if (vx_device_query (vx_device, VX_CAPS_NUM_RV_REGS, &rv_regs) != 0
+      || rv_regs < 32)
+    rv_regs = 32;
+  dd->rv_regs = rv_regs;
 
   cl_int caps_err = vortex_isa_check(isa_flags, is_64bit);
   if (caps_err == CL_SUCCESS)
@@ -925,7 +963,7 @@ pocl_vortex_init (unsigned j, cl_device_id dev, const char* parameters)
   dev->llvm_cpu = NULL;
   dev->address_bits = is_64bit ? 64 : 32;
   dev->llvm_target_triplet = is_64bit ? "riscv64-unknown-unknown-elf" : "riscv32-unknown-unknown-elf";
-  dev->llvm_abi = is_64bit ? "lp64d" : "ilp32f";
+  dev->llvm_abi = is_64bit ? "lp64" : "ilp32";
   dev->llvm_cpu = is_64bit ? "generic-rv64" : "generic-rv32";
   /* On a TFU device, the library's TFU variant (lib/kernel/vortex/CMakeLists.txt);
    * the default one if it is not installed. */
@@ -1181,9 +1219,18 @@ int pocl_vortex_post_build_program (cl_program program, cl_uint device_i) {
       break;
     }
 
+    /* Kernels use the device's registers per thread through the register
+     * windows (-riscv-vortex-max-regs); the image records the count, and the
+     * loader refuses an image that needs more than the device has. */
+    char max_regs_cflags[64] = "";
+    if (ddata->rv_regs > 32)
+      snprintf (max_regs_cflags, sizeof (max_regs_cflags),
+                "-mllvm -riscv-vortex-max-regs=%u", (unsigned)ddata->rv_regs);
+
     result = compile_vortex_program(sz_program_vxbin,
                                     program->llvm_irs[device_i],
                                     slot,
+                                    max_regs_cflags,
                                     /* The final compile takes its target
                                      * features from the command line. */
                                     ddata->tfu ? "-Xclang -target-feature "

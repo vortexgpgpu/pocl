@@ -487,7 +487,8 @@ void vortex_tfu_lower(void* llvm_module, int rcp_fast, int rsqrt_fast) {
 }
 
 int compile_vortex_program(char* sz_program_vxbin, void* llvm_module,
-                           unsigned module_slot, const char* extra_cflags,
+                           unsigned module_slot, const char* base_cflags,
+                           const char* extra_cflags,
                            const char* recip_estimates) {
   int err;
 
@@ -505,6 +506,8 @@ int compile_vortex_program(char* sz_program_vxbin, void* llvm_module,
     POCL_MSG_ERR("'POCL_VORTEX_CFLAGS' need to be set\n");
     return -1;
   }
+  if (base_cflags != nullptr && base_cflags[0] != '\0')
+    build_cflags = std::string(base_cflags) + " " + build_cflags;
   if (extra_cflags != nullptr) {
     build_cflags += " ";
     build_cflags += extra_cflags;

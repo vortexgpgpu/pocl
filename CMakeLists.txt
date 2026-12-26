@@ -2345,7 +2345,7 @@ if(ENABLE_VORTEX)
   # and its fast-math lowering in user code. An LLVM without it builds the
   # driver as before, and a TFU device then runs without the TFU.
   custom_try_compile_clang_silent("" "return (int)__builtin_riscv_vx_tfu_rcpf(2.0f);"
-    VORTEX_TFU_RESULT "--target=riscv32" "-march=rv32imaf"
+    VORTEX_TFU_RESULT "--target=riscv32" "-march=rv32ima_zfinx"
     "-Xclang" "-target-feature" "-Xclang" "+xvortextfu")
   if(VORTEX_TFU_RESULT EQUAL 0)
     set(VORTEX_LLVM_HAS_TFU 1)

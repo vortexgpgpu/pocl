@@ -12,12 +12,14 @@ void remove_extension(char* filename);
 /* module_slot: index of this program within its device context. Slot 0 links
  * at the default STARTUP_ADDR; slot N>0 is shifted so multiple co-resident
  * programs (e.g. hybridsort's bucketsort + mergesort) get non-overlapping
- * device code regions. extra_cflags, or NULL, is appended to
- * POCL_VORTEX_CFLAGS (target features); recip_estimates, or NULL, is the
+ * device code regions. base_cflags, or NULL, goes before POCL_VORTEX_CFLAGS
+ * (the device's defaults, which the variable may override); extra_cflags, or
+ * NULL, is appended to it (target features); recip_estimates, or NULL, is the
  * "reciprocal-estimates" attribute (the -mrecip= equivalent) every function of
  * the program gets. */
 int compile_vortex_program(char* sz_program_vxbin, void* llvm_module,
-                           unsigned module_slot, const char* extra_cflags,
+                           unsigned module_slot, const char* base_cflags,
+                           const char* extra_cflags,
                            const char* recip_estimates);
 
 /* On a TFU device, before the kernel library is inlined: puts the program's
