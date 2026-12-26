@@ -4,7 +4,7 @@
  * namespace gated on __VORTEX__ and is not usable from OpenCL-C. It is only a
  * raw CUSTOM1 `.insn` encoding, though, so we re-declare it as an OpenCL-C
  * static inline with the identical encoding. This needs no backend support
- * (the PoCL kernel bitcode is plain rv32imaf, no +xvortex): a `.insn` emits
+ * (the PoCL kernel bitcode is plain rv32ima_zfinx, no +xvortex): a `.insn` emits
  * the raw instruction word directly. The FF op traps as illegal unless the
  * device was configured with VX_CFG_EXT_TEX_ENABLE, which is exactly the
  * Tier-A eligibility gate — a non-TEX build never reaches this path (the host
